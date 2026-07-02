@@ -286,6 +286,7 @@ export interface AppGenre {
 export interface AppDetails {
   name: string;
   steam_appid: number;
+  type?: string;                     // "game" | "dlc" | "demo" | "mod" | "video" | etc.
   short_description?: string;
   developers?: string[];
   publishers?: string[];

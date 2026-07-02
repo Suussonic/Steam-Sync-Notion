@@ -781,6 +781,7 @@ function buildLibraryDbSchema() {
     Galerie: { checkbox: {} },
     "Galerie v2": { checkbox: {} },
     "Galerie v3": { checkbox: {} },
+    "Galerie v4": { checkbox: {} },
   };
 }
 
@@ -1050,18 +1051,20 @@ async function syncGames(
   // Fetch all existing entries to build an appId → { pageId, hasGallery, hasGalleryV2 } map
   onProgress("Lecture des entrées existantes...");
   const existing = await fetchAllDatabasePages(notion, dbId);
-  const existingByAppId = new Map<number, { pageId: string; hasGallery: boolean; hasGalleryV2: boolean; hasGalleryV3: boolean }>();
+  const existingByAppId = new Map<number, { pageId: string; hasGallery: boolean; hasGalleryV2: boolean; hasGalleryV3: boolean; hasGalleryV4: boolean }>();
   for (const page of existing) {
     const appIdProp = page.properties["App ID"];
     const galerieProp = page.properties["Galerie"];
     const galerieV2Prop = page.properties["Galerie v2"];
     const galerieV3Prop = page.properties["Galerie v3"];
+    const galerieV4Prop = page.properties["Galerie v4"];
     if (appIdProp?.type === "number" && appIdProp.number !== null) {
       existingByAppId.set(appIdProp.number, {
         pageId: page.id,
         hasGallery: galerieProp?.type === "checkbox" ? galerieProp.checkbox : false,
         hasGalleryV2: galerieV2Prop?.type === "checkbox" ? galerieV2Prop.checkbox : false,
         hasGalleryV3: galerieV3Prop?.type === "checkbox" ? galerieV3Prop.checkbox : false,
+        hasGalleryV4: galerieV4Prop?.type === "checkbox" ? galerieV4Prop.checkbox : false,
       });
     }
   }
@@ -1069,6 +1072,8 @@ async function syncGames(
   onProgress(
     `${existingByAppId.size} existants · ${ownedGames.length} total — mise à jour...`
   );
+
+  const ownedAppIds = new Set(ownedGames.map((g) => g.appid));
 
   let synced = 0;
   await batchProcess(ownedGames, 5, 1200, async (game) => {
@@ -1092,6 +1097,8 @@ async function syncGames(
       ? getGameIconUrl(game.appid, game.img_icon_url)
       : null;
 
+    const dlcItems = buildDlcItems(game.appid, storeDetails, ownedAppIds, storeDetailsMap);
+
     if (existingEntry) {
       await notionRetry(() =>
         notion.pages.update({
@@ -1100,17 +1107,17 @@ async function syncGames(
           cover: { type: "external", external: { url: coverUrl } },
         })
       );
-      if (!existingEntry.hasGalleryV3) {
-        syncLog(`[Gallery] appId=${game.appid} — MIGRATION v3 (galerie complète)`);
-        await replaceGalleryBlocks(notion, existingEntry.pageId, game.appid, storeDetails, game.img_icon_url);
+      if (!existingEntry.hasGalleryV4) {
+        syncLog(`[Gallery] appId=${game.appid} — MIGRATION v4 (galerie + DLC)`);
+        await replaceGalleryBlocks(notion, existingEntry.pageId, game.appid, storeDetails, game.img_icon_url, dlcItems);
         await notionRetry(() =>
           notion.pages.update({
             page_id: existingEntry.pageId,
-            properties: { Galerie: { checkbox: true }, "Galerie v2": { checkbox: true }, "Galerie v3": { checkbox: true } },
+            properties: { Galerie: { checkbox: true }, "Galerie v2": { checkbox: true }, "Galerie v3": { checkbox: true }, "Galerie v4": { checkbox: true } },
           })
         );
       } else {
-        syncLog(`[Gallery] appId=${game.appid} — IGNORÉ (v3 déjà appliqué)`);
+        syncLog(`[Gallery] appId=${game.appid} — IGNORÉ (v4 déjà appliqué)`);
       }
     } else {
       await notionRetry(() =>
@@ -1120,9 +1127,9 @@ async function syncGames(
           ...(iconUrl
             ? { icon: { type: "external", external: { url: iconUrl } } }
             : {}),
-          properties: { ...properties, Galerie: { checkbox: true }, "Galerie v2": { checkbox: true }, "Galerie v3": { checkbox: true } },
+          properties: { ...properties, Galerie: { checkbox: true }, "Galerie v2": { checkbox: true }, "Galerie v3": { checkbox: true }, "Galerie v4": { checkbox: true } },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          children: buildGameImageBlocks(game.appid, storeDetails, game.img_icon_url) as any,
+          children: buildGameImageBlocks(game.appid, storeDetails, game.img_icon_url, dlcItems) as any,
         })
       );
     }
@@ -1136,21 +1143,22 @@ async function syncGames(
 }
 
 /**
- * Replaces the "Galerie" section in a Notion page with the full v3 asset set.
+ * Replaces the "Galerie" section in a Notion page with the full v4 asset set (gallery + DLC).
  */
 async function replaceGalleryBlocks(
   notion: Client,
   pageId: string,
   appId: number,
   store: AppDetails | undefined,
-  iconHash?: string
+  iconHash?: string,
+  dlcItems?: DlcItem[]
 ): Promise<void> {
   // 1. List child blocks to find old gallery section
   const { results } = await notionRetry(() =>
     notion.blocks.children.list({ block_id: pageId, page_size: 100 })
   );
 
-  // 2. Identify heading_3 "Galerie" + subsequent image blocks
+  // 2. Identify heading_3 "Galerie" + subsequent blocks (images + DLC section)
   let inGallery = false;
   const toDelete: string[] = [];
   for (const block of results) {
@@ -1166,10 +1174,10 @@ async function replaceGalleryBlocks(
       if (inGallery) break; // Another heading = end of gallery section
     }
     if (inGallery) {
-      if (b.type === "image") {
+      if (b.type === "image" || b.type === "bulleted_list_item") {
         toDelete.push(b.id);
       } else {
-        break; // Stop at first non-image block
+        break; // Stop at first unrelated block
       }
     }
   }
@@ -1183,16 +1191,62 @@ async function replaceGalleryBlocks(
     }
   }
 
-  // 4. Append fresh gallery blocks with all library assets
+  // 4. Append fresh gallery + DLC blocks
   await notionRetry(() =>
     notion.blocks.children.append({
       block_id: pageId,
-      children: buildGameImageBlocks(appId, store, iconHash) as BlockObjectRequest[],
+      children: buildGameImageBlocks(appId, store, iconHash, dlcItems) as BlockObjectRequest[],
     })
   );
 }
 
-function buildGameImageBlocks(appId: number, store?: AppDetails, iconHash?: string): BlockObjectRequest[] {
+// ─── DLC types + helper ───────────────────────────────────────────────────────
+
+interface DlcItem {
+  appId: number;
+  name: string;
+  owned: boolean;
+  releaseDate?: string;   // ISO date string
+  price?: number;         // in euros
+  isFree?: boolean;
+}
+
+/**
+ * Build the list of DLC items for a game page, using only data already in storeDetailsMap
+ * (no additional API calls). Non-owned DLC show as "❌" with app ID and store link.
+ */
+function buildDlcItems(
+  gameAppId: number,
+  store: AppDetails | undefined,
+  ownedAppIds: Set<number>,
+  storeDetailsMap: Map<number, AppDetails>
+): DlcItem[] {
+  if (!store?.dlc || store.dlc.length === 0) return [];
+  return store.dlc.map((dlcId): DlcItem => {
+    const dlcStore = storeDetailsMap.get(dlcId);
+    const owned = ownedAppIds.has(dlcId);
+    if (dlcStore) {
+      const releaseDate =
+        dlcStore.release_date && !dlcStore.release_date.coming_soon
+          ? parseSteamDate(dlcStore.release_date.date) ?? undefined
+          : undefined;
+      return {
+        appId: dlcId,
+        name: dlcStore.name ?? `DLC ${dlcId}`,
+        owned,
+        releaseDate,
+        price:
+          !dlcStore.is_free && dlcStore.price_overview
+            ? dlcStore.price_overview.final / 100
+            : undefined,
+        isFree: dlcStore.is_free,
+      };
+    }
+    return { appId: dlcId, name: `App ID ${dlcId}`, owned };
+  });
+}
+
+function buildGameImageBlocks(appId: number, store?: AppDetails, iconHash?: string, dlcItems?: DlcItem[]): BlockObjectRequest[] {
   const CDN = `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}`;
 
   const img = (url: string): BlockObjectRequest => ({
@@ -1234,6 +1288,73 @@ function buildGameImageBlocks(appId: number, store?: AppDetails, iconHash?: stri
   if (store?.screenshots?.length) {
     for (const ss of store.screenshots.slice(0, 8)) {
       blocks.push(img(ss.path_full));
+    }
+  }
+
+  // DLC section — max 50 entrées pour rester sous la limite Notion (100 blocs/requête)
+  if (dlcItems && dlcItems.length > 0) {
+    const owned = dlcItems.filter((d) => d.owned).length;
+    blocks.push({
+      type: "heading_3",
+      heading_3: {
+        rich_text: [
+          {
+            type: "text",
+            text: {
+              content: `DLC (${owned} possédé${owned !== 1 ? "s" : ""} / ${dlcItems.length} au total)`,
+            },
+          },
+        ],
+        color: "default",
+        is_toggleable: false,
+      },
+    });
+
+    const shown = dlcItems.slice(0, 50);
+    for (const dlc of shown) {
+      let label = dlc.owned ? "✅ " : "❌ ";
+      label += dlc.name;
+      if (dlc.releaseDate) {
+        // Format ISO → DD/MM/YYYY
+        const [y, m, d] = dlc.releaseDate.split("-");
+        label += ` — ${d}/${m}/${y}`;
+      }
+      if (dlc.isFree) label += " — Gratuit";
+      else if (dlc.price !== undefined) label += ` — ${dlc.price.toFixed(2)} €`;
+
+      blocks.push({
+        type: "bulleted_list_item",
+        bulleted_list_item: {
+          rich_text: [
+            {
+              type: "text",
+              text: {
+                content: label,
+                link: { url: `https://store.steampowered.com/app/${dlc.appId}` },
+              },
+            },
+          ],
+          color: "default",
+        },
+      });
+    }
+
+    if (dlcItems.length > 50) {
+      blocks.push({
+        type: "bulleted_list_item",
+        bulleted_list_item: {
+          rich_text: [
+            {
+              type: "text",
+              text: {
+                content: `… et ${dlcItems.length - 50} autres DLC`,
+                link: { url: `https://store.steampowered.com/app/${appId}` },
+              },
+            },
+          ],
+          color: "gray",
+        },
+      });
     }
   }
 
@@ -2735,6 +2856,8 @@ async function syncStats(
   onProgress(`${total} statistiques synchronisées.`);
   return total;
 }
+
+// ─── Schema migration ─────────────────────────────────────────────────────────
 
 // ─── Schema migration ─────────────────────────────────────────────────────────
 
