@@ -658,15 +658,19 @@ export async function getBulkAppDetails(
 
   syncLog(`[StoreAPI] getBulkAppDetails: ${appIds.length} jeux à récupérer`);
 
-  const CONCURRENCY = 3;          // 3 requêtes simultanées max pour éviter le rate-limit Steam
-  const BATCH_DELAY_MS = 1500;    // pause entre chaque batch
-  const RETRY_WAIT_MS = 15000;    // attente avant retry en cas de 429
+  // Sequential with 800ms between requests stays under Steam's ~1.5 req/s rate limit.
+  // On 429: wait 60s then retry once; on second 429: skip and log.
+  const DELAY_MS = 800;
+  const RETRY_WAIT_MS = 60_000;
 
   let ok = 0, fail = 0;
 
-  async function fetchOne(appId: number): Promise<void> {
+  for (let i = 0; i < appIds.length; i++) {
+    const appId = appIds[i];
     const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=fr&l=french`;
-    for (let attempt = 0; attempt <= 1; attempt++) {
+
+    let done = false;
+    for (let attempt = 0; attempt <= 1 && !done; attempt++) {
       try {
         const res = await fetch(url, { cache: "no-store", headers: STORE_FETCH_HEADERS });
         if (res.ok) {
@@ -682,28 +686,25 @@ export async function getBulkAppDetails(
             fail++;
             syncLog(`[StoreAPI] ÉCHEC appId=${appId} — success=${entry?.success ?? "absent"}`);
           }
-          return;
+          done = true;
         } else if (res.status === 429 && attempt === 0) {
-          syncLog(`[StoreAPI] HTTP 429 appId=${appId} — attente ${RETRY_WAIT_MS}ms puis retry`);
+          syncLog(`[StoreAPI] HTTP 429 appId=${appId} — attente ${RETRY_WAIT_MS / 1000}s puis retry`);
           await new Promise((r) => setTimeout(r, RETRY_WAIT_MS));
-          // retry (next loop iteration)
+          // loop continues for retry
         } else {
           fail++;
           syncLog(`[StoreAPI] HTTP ${res.status} appId=${appId}`);
-          return;
+          done = true;
         }
       } catch (err) {
         fail++;
         syncLog(`[StoreAPI] Exception appId=${appId}: ${String(err)}`);
-        return;
+        done = true;
       }
     }
-  }
 
-  for (let i = 0; i < appIds.length; i += CONCURRENCY) {
-    await Promise.all(appIds.slice(i, i + CONCURRENCY).map(fetchOne));
-    if (i + CONCURRENCY < appIds.length) {
-      await new Promise((r) => setTimeout(r, BATCH_DELAY_MS));
+    if (i < appIds.length - 1) {
+      await new Promise((r) => setTimeout(r, DELAY_MS));
     }
   }
 
@@ -920,4 +921,91 @@ export async function getInventoryItems(steamId: string): Promise<InventoryItem[
     )
   );
   return results.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+}
+
+// ─── DLC details via IStoreBrowseService ─────────────────────────────────────
+
+export interface DlcDetail {
+  appId: number;
+  name: string;
+  isFree: boolean;
+  headerImage?: string;
+  releaseTimestamp?: number;  // Unix timestamp
+  priceFinalCents?: number;
+  priceInitialCents?: number;
+  discountPct?: number;
+  priceFormatted?: string;       // e.g. "6,99€"
+  priceInitialFormatted?: string;
+}
+
+/**
+ * Fetch DLC metadata for a list of base-game appIds using
+ * IStoreBrowseService/GetDLCForApps/v1 (no API key required).
+ * Batches 50 games per request and returns a Map<gameAppId, DlcDetail[]>.
+ */
+export async function getDlcForApps(
+  gameAppIds: number[]
+): Promise<Map<number, DlcDetail[]>> {
+  const result = new Map<number, DlcDetail[]>();
+  if (gameAppIds.length === 0) return result;
+
+  const BATCH = 50;
+  const DELAY_MS = 600;
+
+  for (let i = 0; i < gameAppIds.length; i += BATCH) {
+    const batch = gameAppIds.slice(i, i + BATCH);
+
+    try {
+      // Build query: appids[0]=X&appids[1]=Y&...
+      const params = batch
+        .map((id, idx) => `appids[${idx}]=${id}`)
+        .join("&");
+      const url = `https://store.steampowered.com/IStoreBrowseService/GetDLCForApps/v1/?${params}&cc=fr&l=french`;
+
+      const res = await fetch(url, {
+        cache: "no-store",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Accept: "application/json",
+        },
+      });
+      if (!res.ok) {
+        syncLog(`[DLC] HTTP ${res.status} batch[${i}..${i + batch.length - 1}]`);
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const raw = (await res.json()) as { response?: { apps?: any[] } };
+        const apps = raw?.response?.apps ?? [];
+        for (const app of apps) {
+          const gameId: number = app.appid;
+          const dlcs: DlcDetail[] = (app.dlcs ?? []).map(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (d: any): DlcDetail => {
+              const price = d.prices?.[0];
+              return {
+                appId: d.appid as number,
+                name: d.name ?? `DLC ${d.appid}`,
+                isFree: d.is_free ?? false,
+                headerImage: d.header_image ?? undefined,
+                releaseTimestamp: d.release?.steam_release_date ?? undefined,
+                priceFinalCents: price?.final ?? undefined,
+                priceInitialCents: price?.initial ?? undefined,
+                discountPct: price?.discount_pct ?? undefined,
+                priceFormatted: price?.formatted_final ?? undefined,
+                priceInitialFormatted: price?.formatted_initial ?? undefined,
+              };
+            }
+          );
+          if (dlcs.length > 0) result.set(gameId, dlcs);
+        }
+      }
+    } catch (err) {
+      syncLog(`[DLC] Exception batch[${i}..${i + batch.length - 1}]: ${String(err)}`);
+    }
+
+    if (i + BATCH < gameAppIds.length) {
+      await new Promise((r) => setTimeout(r, DELAY_MS));
+    }
+  }
+
+  return result;
 }

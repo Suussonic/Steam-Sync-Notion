@@ -53,6 +53,7 @@ import {
   getPlayerGroups,
   getCurrentPlayerCount,
   getUserStatsForGame,
+  getDlcForApps,
   type OwnedGame,
   type RecentlyPlayedGame,
   type AppDetails,
@@ -66,6 +67,7 @@ import {
   type BadgeAssetInfo,
   type TradingCard,
   type GameStatEntry,
+  type DlcDetail,
 } from "@/lib/steam/api";
 
 import {
@@ -243,6 +245,17 @@ export async function syncSteamToNotion(
       (msg) => report(msg)
     );
 
+    // ── Step 3b: DLC details via IStoreBrowseService ─────────────────────────
+    const gamesWithDlcIds = ownedGames
+      .filter((g) => (storeDetailsMap.get(g.appid)?.dlc?.length ?? 0) > 0)
+      .map((g) => g.appid);
+    let dlcDetailsMap = new Map<number, DlcDetail[]>();
+    if (gamesWithDlcIds.length > 0) {
+      report(`Récupération des DLC pour ${gamesWithDlcIds.length} jeux...`);
+      dlcDetailsMap = await getDlcForApps(gamesWithDlcIds);
+      report(`DLC récupérés pour ${dlcDetailsMap.size} jeux.`);
+    }
+
     // ── Step 4: Badges, friends, groups, workshop (parallel) ─────────────
     report("Récupération badges, amis, groupes, workshop...");
     const [playerBadges, rawFriends, workshopItems, groups] =
@@ -389,6 +402,7 @@ export async function syncSteamToNotion(
       storeDetailsMap,
       playerCountMap,
       steamapisDetailsMap,
+      dlcDetailsMap,
       (msg) => report(msg)
     );
 
@@ -782,6 +796,8 @@ function buildLibraryDbSchema() {
     "Galerie v2": { checkbox: {} },
     "Galerie v3": { checkbox: {} },
     "Galerie v4": { checkbox: {} },
+    "Galerie v5": { checkbox: {} },
+    "DLC DB": { rich_text: {} },
   };
 }
 
@@ -1046,25 +1062,37 @@ async function syncGames(
   storeDetailsMap: Map<number, AppDetails>,
   playerCountMap: Map<number, number>,
   steamapisDetailsMap: Map<number, SteamapisAppDetails>,
+  dlcDetailsMap: Map<number, DlcDetail[]>,
   onProgress: (msg: string) => void
 ): Promise<number> {
-  // Fetch all existing entries to build an appId → { pageId, hasGallery, hasGalleryV2 } map
+  // Fetch all existing entries to build an appId → { pageId, hasGallery, ... } map
   onProgress("Lecture des entrées existantes...");
   const existing = await fetchAllDatabasePages(notion, dbId);
-  const existingByAppId = new Map<number, { pageId: string; hasGallery: boolean; hasGalleryV2: boolean; hasGalleryV3: boolean; hasGalleryV4: boolean }>();
+  const existingByAppId = new Map<number, {
+    pageId: string;
+    hasGallery: boolean;
+    hasGalleryV2: boolean;
+    hasGalleryV3: boolean;
+    hasGalleryV4: boolean;
+    hasGalleryV5: boolean;
+    dlcDbId?: string;
+  }>();
   for (const page of existing) {
     const appIdProp = page.properties["App ID"];
-    const galerieProp = page.properties["Galerie"];
-    const galerieV2Prop = page.properties["Galerie v2"];
-    const galerieV3Prop = page.properties["Galerie v3"];
-    const galerieV4Prop = page.properties["Galerie v4"];
     if (appIdProp?.type === "number" && appIdProp.number !== null) {
+      const gv5 = page.properties["Galerie v5"];
+      const dlcDbProp = page.properties["DLC DB"];
       existingByAppId.set(appIdProp.number, {
         pageId: page.id,
-        hasGallery: galerieProp?.type === "checkbox" ? galerieProp.checkbox : false,
-        hasGalleryV2: galerieV2Prop?.type === "checkbox" ? galerieV2Prop.checkbox : false,
-        hasGalleryV3: galerieV3Prop?.type === "checkbox" ? galerieV3Prop.checkbox : false,
-        hasGalleryV4: galerieV4Prop?.type === "checkbox" ? galerieV4Prop.checkbox : false,
+        hasGallery: page.properties["Galerie"]?.type === "checkbox" ? (page.properties["Galerie"] as { type: "checkbox"; checkbox: boolean }).checkbox : false,
+        hasGalleryV2: page.properties["Galerie v2"]?.type === "checkbox" ? (page.properties["Galerie v2"] as { type: "checkbox"; checkbox: boolean }).checkbox : false,
+        hasGalleryV3: page.properties["Galerie v3"]?.type === "checkbox" ? (page.properties["Galerie v3"] as { type: "checkbox"; checkbox: boolean }).checkbox : false,
+        hasGalleryV4: page.properties["Galerie v4"]?.type === "checkbox" ? (page.properties["Galerie v4"] as { type: "checkbox"; checkbox: boolean }).checkbox : false,
+        hasGalleryV5: gv5?.type === "checkbox" ? gv5.checkbox : false,
+        dlcDbId:
+          dlcDbProp?.type === "rich_text" && dlcDbProp.rich_text.length > 0
+            ? dlcDbProp.rich_text[0].plain_text || undefined
+            : undefined,
       });
     }
   }
@@ -1097,7 +1125,7 @@ async function syncGames(
       ? getGameIconUrl(game.appid, game.img_icon_url)
       : null;
 
-    const dlcItems = buildDlcItems(game.appid, storeDetails, ownedAppIds, storeDetailsMap);
+    const dlcItems = buildDlcItems(game.appid, storeDetails, ownedAppIds, storeDetailsMap, dlcDetailsMap);
 
     if (existingEntry) {
       await notionRetry(() =>
@@ -1119,8 +1147,36 @@ async function syncGames(
       } else {
         syncLog(`[Gallery] appId=${game.appid} — IGNORÉ (v4 déjà appliqué)`);
       }
+
+      // DLC inline database (v5) — additive only, never deletes existing blocks
+      if (dlcItems.length > 0 && !existingEntry.hasGalleryV5) {
+        syncLog(`[DLC] appId=${game.appid} — création base DLC (${dlcItems.length} entrées)`);
+        try {
+          const dlcDbId = await syncGameDlcDatabase(notion, existingEntry.pageId, dlcItems, existingEntry.dlcDbId);
+          await notionRetry(() =>
+            notion.pages.update({
+              page_id: existingEntry.pageId,
+              properties: {
+                "Galerie v5": { checkbox: true },
+                "DLC DB": { rich_text: [{ text: { content: dlcDbId } }] },
+              },
+            })
+          );
+          syncLog(`[DLC] appId=${game.appid} — OK (dbId=${dlcDbId})`);
+        } catch (err) {
+          syncLog(`[DLC] appId=${game.appid} — ERREUR: ${String(err)}`);
+        }
+      } else if (dlcItems.length > 0 && existingEntry.hasGalleryV5 && existingEntry.dlcDbId) {
+        // Already has DLC DB — just update entries
+        try {
+          await syncGameDlcDatabase(notion, existingEntry.pageId, dlcItems, existingEntry.dlcDbId);
+          syncLog(`[DLC] appId=${game.appid} — mis à jour (${dlcItems.length} entrées)`);
+        } catch (err) {
+          syncLog(`[DLC] appId=${game.appid} — ERREUR mise à jour: ${String(err)}`);
+        }
+      }
     } else {
-      await notionRetry(() =>
+      const created = (await notionRetry(() =>
         notion.pages.create({
           parent: { database_id: dbId },
           cover: { type: "external", external: { url: coverUrl } },
@@ -1131,7 +1187,27 @@ async function syncGames(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           children: buildGameImageBlocks(game.appid, storeDetails, game.img_icon_url, dlcItems) as any,
         })
-      );
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      )) as any;
+
+      // Create DLC database for new pages with DLC
+      if (dlcItems.length > 0) {
+        try {
+          const dlcDbId = await syncGameDlcDatabase(notion, created.id as string, dlcItems, undefined);
+          await notionRetry(() =>
+            notion.pages.update({
+              page_id: created.id as string,
+              properties: {
+                "Galerie v5": { checkbox: true },
+                "DLC DB": { rich_text: [{ text: { content: dlcDbId } }] },
+              },
+            })
+          );
+          syncLog(`[DLC] appId=${game.appid} — nouveau (${dlcItems.length} entrées, dbId=${dlcDbId})`);
+        } catch (err) {
+          syncLog(`[DLC] appId=${game.appid} — ERREUR création: ${String(err)}`);
+        }
+      }
     }
     synced++;
     if (synced % 25 === 0) {
@@ -1206,44 +1282,216 @@ interface DlcItem {
   appId: number;
   name: string;
   owned: boolean;
-  releaseDate?: string;   // ISO date string
-  price?: number;         // in euros
+  releaseDate?: string;          // ISO YYYY-MM-DD
+  priceFinalCents?: number;
+  priceInitialCents?: number;
+  discountPct?: number;
+  priceFormatted?: string;
+  priceInitialFormatted?: string;
+  price?: number;                // kept for bulleted-list display (final price in €)
   isFree?: boolean;
+  imageUrl?: string;
 }
 
 /**
- * Build the list of DLC items for a game page, using only data already in storeDetailsMap
- * (no additional API calls). Non-owned DLC show as "❌" with app ID and store link.
+ * Build DLC items for a game.
+ * Primary source: dlcDetailsMap (IStoreBrowseService — has names for ALL DLC).
+ * Fallback:       storeDetailsMap (appdetails — only available for owned/visible DLC).
  */
 function buildDlcItems(
   gameAppId: number,
   store: AppDetails | undefined,
   ownedAppIds: Set<number>,
-  storeDetailsMap: Map<number, AppDetails>
+  storeDetailsMap: Map<number, AppDetails>,
+  dlcDetailsMap?: Map<number, DlcDetail[]>
 ): DlcItem[] {
   if (!store?.dlc || store.dlc.length === 0) return [];
+
+  const browseByAppId = new Map<number, DlcDetail>(
+    (dlcDetailsMap?.get(gameAppId) ?? []).map((d) => [d.appId, d])
+  );
+
   return store.dlc.map((dlcId): DlcItem => {
-    const dlcStore = storeDetailsMap.get(dlcId);
     const owned = ownedAppIds.has(dlcId);
-    if (dlcStore) {
-      const releaseDate =
-        dlcStore.release_date && !dlcStore.release_date.coming_soon
-          ? parseSteamDate(dlcStore.release_date.date) ?? undefined
-          : undefined;
+    const browse = browseByAppId.get(dlcId);
+    const fallback = storeDetailsMap.get(dlcId);
+
+    if (browse) {
+      const releaseDate = browse.releaseTimestamp
+        ? new Date(browse.releaseTimestamp * 1000).toISOString().split("T")[0]
+        : fallback?.release_date && !fallback.release_date.coming_soon
+        ? parseSteamDate(fallback.release_date.date) ?? undefined
+        : undefined;
+
+      const priceFinal = browse.priceFinalCents;
       return {
         appId: dlcId,
-        name: dlcStore.name ?? `DLC ${dlcId}`,
+        name: browse.name,
         owned,
         releaseDate,
-        price:
-          !dlcStore.is_free && dlcStore.price_overview
-            ? dlcStore.price_overview.final / 100
-            : undefined,
-        isFree: dlcStore.is_free,
+        isFree: browse.isFree,
+        priceFinalCents: priceFinal,
+        priceInitialCents: browse.priceInitialCents,
+        discountPct: browse.discountPct,
+        priceFormatted: browse.priceFormatted,
+        priceInitialFormatted: browse.priceInitialFormatted,
+        price: priceFinal != null ? priceFinal / 100 : undefined,
+        imageUrl:
+          browse.headerImage ??
+          `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${dlcId}/header.jpg`,
       };
     }
-    return { appId: dlcId, name: `App ID ${dlcId}`, owned };
+
+    if (fallback) {
+      const releaseDate =
+        fallback.release_date && !fallback.release_date.coming_soon
+          ? parseSteamDate(fallback.release_date.date) ?? undefined
+          : undefined;
+      const priceFinal = fallback.price_overview?.final;
+      return {
+        appId: dlcId,
+        name: fallback.name ?? `DLC ${dlcId}`,
+        owned,
+        releaseDate,
+        isFree: fallback.is_free,
+        priceFinalCents: priceFinal,
+        priceInitialCents: fallback.price_overview?.initial,
+        discountPct: fallback.price_overview?.discount_percent,
+        priceFormatted: fallback.price_overview?.final_formatted,
+        priceInitialFormatted: fallback.price_overview?.initial_formatted,
+        price: priceFinal != null ? priceFinal / 100 : undefined,
+        imageUrl: fallback.header_image ?? undefined,
+      };
+    }
+
+    return { appId: dlcId, name: `DLC ${dlcId}`, owned };
   });
+}
+
+// ─── DLC inline database ─────────────────────────────────────────────────────
+
+function buildDlcDbSchema() {
+  return {
+    Nom: { title: {} },
+    "App ID": { number: { format: "number" as const } },
+    "Prix (€)": { number: { format: "number" as const } },
+    "Prix initial (€)": { number: { format: "number" as const } },
+    "Remise (%)": { number: { format: "number" as const } },
+    "Date de sortie": { date: {} },
+    Possédé: { checkbox: {} },
+    Gratuit: { checkbox: {} },
+    "Image (URL)": { url: {} },
+    "Page Steam": { url: {} },
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function buildDlcPageProperties(dlc: DlcItem): Record<string, any> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const props: Record<string, any> = {
+    Nom: { title: [{ text: { content: dlc.name } }] },
+    "App ID": { number: dlc.appId },
+    Possédé: { checkbox: dlc.owned },
+    Gratuit: { checkbox: dlc.isFree ?? false },
+    "Page Steam": { url: `https://store.steampowered.com/app/${dlc.appId}` },
+  };
+  if (dlc.releaseDate) {
+    props["Date de sortie"] = { date: { start: dlc.releaseDate } };
+  }
+  if (!dlc.isFree) {
+    if (dlc.priceFinalCents != null) {
+      props["Prix (€)"] = { number: dlc.priceFinalCents / 100 };
+    }
+    if (dlc.priceInitialCents != null && dlc.priceInitialCents !== dlc.priceFinalCents) {
+      props["Prix initial (€)"] = { number: dlc.priceInitialCents / 100 };
+    }
+    if (dlc.discountPct != null && dlc.discountPct > 0) {
+      props["Remise (%)"] = { number: dlc.discountPct };
+    }
+  }
+  if (dlc.imageUrl) {
+    props["Image (URL)"] = { url: dlc.imageUrl };
+  }
+  return props;
+}
+
+/**
+ * Create or update the inline DLC database inside a game page.
+ * NEVER deletes any existing page content — only appends the database if absent,
+ * then upserts DLC entries.
+ * Returns the database ID (stored in the game page's "DLC DB" property).
+ */
+async function syncGameDlcDatabase(
+  notion: Client,
+  gamePageId: string,
+  dlcItems: DlcItem[],
+  existingDlcDbId?: string
+): Promise<string> {
+  // 1. Find or create the DLC inline database
+  let dbId = existingDlcDbId;
+
+  if (dbId) {
+    try {
+      const db = await notionRetry(() =>
+        notion.databases.retrieve({ database_id: dbId! })
+      );
+      if ((db as { archived?: boolean }).archived) dbId = undefined;
+    } catch {
+      dbId = undefined;
+    }
+  }
+
+  if (!dbId) {
+    const db = await notionRetry(() =>
+      notion.databases.create({
+        parent: { type: "page_id", page_id: gamePageId },
+        is_inline: true,
+        title: [{ type: "text", text: { content: "DLC" } }],
+        properties: buildDlcDbSchema(),
+      })
+    );
+    dbId = db.id;
+  } else {
+    // Ensure new columns exist in case schema was extended
+    await addMissingDatabaseProperties(notion, dbId, buildDlcDbSchema());
+  }
+
+  // 2. Fetch existing DLC rows keyed by App ID
+  const existingPages = await fetchAllDatabasePages(notion, dbId);
+  const existingByAppId = new Map<number, string>(); // appId → pageId
+  for (const page of existingPages) {
+    const prop = page.properties["App ID"];
+    if (prop?.type === "number" && prop.number !== null) {
+      existingByAppId.set(prop.number, page.id);
+    }
+  }
+
+  // 3. Upsert each DLC (3 concurrent, 600ms between batches)
+  await batchProcess(dlcItems, 3, 600, async (dlc) => {
+    const props = buildDlcPageProperties(dlc);
+    const coverUrl = dlc.imageUrl ?? null;
+    const existingPageId = existingByAppId.get(dlc.appId);
+
+    if (existingPageId) {
+      await notionRetry(() =>
+        notion.pages.update({
+          page_id: existingPageId,
+          properties: props,
+          ...(coverUrl ? { cover: { type: "external", external: { url: coverUrl } } } : {}),
+        })
+      );
+    } else {
+      await notionRetry(() =>
+        notion.pages.create({
+          parent: { database_id: dbId! },
+          properties: props,
+          ...(coverUrl ? { cover: { type: "external", external: { url: coverUrl } } } : {}),
+        })
+      );
+    }
+  });
+
+  return dbId;
 }
 
 function buildGameImageBlocks(appId: number, store?: AppDetails, iconHash?: string, dlcItems?: DlcItem[]): BlockObjectRequest[] {
