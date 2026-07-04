@@ -2,6 +2,8 @@ import { getSession } from "@/lib/session";
 import { redirect } from "next/navigation";
 import Image from "next/image";
 import SyncButton from "./SyncButton";
+import NotionConfigModal from "./NotionConfigModal";
+import { DEFAULT_NOTION_SYNC_CONFIG } from "@/lib/notionConfig";
 
 export default async function Dashboard({
   searchParams,
@@ -22,6 +24,7 @@ export default async function Dashboard({
     lastSyncAt,
     lastSyncStats,
     notionSyncPageUrl,
+    notionSyncConfig,
   } = session;
   const { error } = await searchParams;
 
@@ -127,11 +130,16 @@ export default async function Dashboard({
           </div>
 
           {bothConnected ? (
-            <SyncButton
-              lastSyncAt={lastSyncAt}
-              lastSyncStats={lastSyncStats}
-              existingPageUrl={notionSyncPageUrl}
-            />
+            <>
+              <NotionConfigModal
+                initialConfig={notionSyncConfig ?? DEFAULT_NOTION_SYNC_CONFIG}
+              />
+              <SyncButton
+                lastSyncAt={lastSyncAt}
+                lastSyncStats={lastSyncStats}
+                existingPageUrl={notionSyncPageUrl}
+              />
+            </>
           ) : (
             <p className="text-xs text-gray-500">
               Connecte Notion (étape 2) pour activer la synchronisation.

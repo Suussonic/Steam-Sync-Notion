@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
 import { syncSteamToNotion } from "@/lib/notion/sync";
+import { DEFAULT_NOTION_SYNC_CONFIG } from "@/lib/notionConfig";
 
 /**
  * Allow up to 5 minutes — syncing a large Steam library takes time.
@@ -49,6 +50,7 @@ export async function POST(_request: NextRequest) {
           existingWorkshopDbId: session.notionWorkshopDbId,
           existingGroupsDbId: session.notionGroupsDbId,
           existingStatsDbId: session.notionStatsDbId,
+          config: session.notionSyncConfig ?? DEFAULT_NOTION_SYNC_CONFIG,
           onProgress: (message) => send({ type: "progress", message }),
         });
 

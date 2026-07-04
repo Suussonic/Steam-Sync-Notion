@@ -1,6 +1,7 @@
 import { type SessionOptions, getIronSession } from "iron-session";
 import { cookies } from "next/headers";
 import type { SteamProfile } from "@/lib/steam/openid";
+import type { NotionSyncConfig } from "@/lib/notionConfig";
 
 export interface SessionData {
   // Steam
@@ -29,6 +30,8 @@ export interface SessionData {
   notionStatsDbId?: string;
   lastSyncAt?: string;
   lastSyncStats?: { games: number; achievements: number };
+  /** Per-user Notion sync configuration. Falls back to DEFAULT_NOTION_SYNC_CONFIG when absent. */
+  notionSyncConfig?: NotionSyncConfig;
 }
 
 export const sessionOptions: SessionOptions = {

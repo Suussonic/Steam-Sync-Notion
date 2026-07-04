@@ -80,6 +80,10 @@ import {
 
 import type { SteamProfile } from "@/lib/steam/openid";
 import { initSyncLog, closeSyncLog, syncLog } from "@/lib/logger";
+import {
+  DEFAULT_NOTION_SYNC_CONFIG,
+  type NotionSyncConfig,
+} from "@/lib/notionConfig";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -100,6 +104,8 @@ export interface SyncOptions {
   existingGroupsDbId?: string;
   existingStatsDbId?: string;
   onProgress?: (message: string) => void;
+  /** Per-user sync configuration. Falls back to DEFAULT_NOTION_SYNC_CONFIG when absent. */
+  config?: NotionSyncConfig;
 }
 
 export interface SyncResult {
@@ -151,6 +157,20 @@ export async function syncSteamToNotion(
     onProgress,
   } = options;
 
+  /** Effective configuration — merge with defaults so every field is present. */
+  const cfg: NotionSyncConfig = {
+    library:      { ...DEFAULT_NOTION_SYNC_CONFIG.library,      ...(options.config?.library      ?? {}) },
+    achievements: { ...DEFAULT_NOTION_SYNC_CONFIG.achievements, ...(options.config?.achievements ?? {}) },
+    profile:      { ...DEFAULT_NOTION_SYNC_CONFIG.profile,      ...(options.config?.profile      ?? {}) },
+    wishlist:     { ...DEFAULT_NOTION_SYNC_CONFIG.wishlist,      ...(options.config?.wishlist     ?? {}) },
+    friends:      { ...DEFAULT_NOTION_SYNC_CONFIG.friends,      ...(options.config?.friends      ?? {}) },
+    badges:       { ...DEFAULT_NOTION_SYNC_CONFIG.badges,       ...(options.config?.badges       ?? {}) },
+    inventory:    { ...DEFAULT_NOTION_SYNC_CONFIG.inventory,    ...(options.config?.inventory    ?? {}) },
+    workshop:     { ...DEFAULT_NOTION_SYNC_CONFIG.workshop,     ...(options.config?.workshop     ?? {}) },
+    groups:       { ...DEFAULT_NOTION_SYNC_CONFIG.groups,       ...(options.config?.groups       ?? {}) },
+    stats:        { ...DEFAULT_NOTION_SYNC_CONFIG.stats,        ...(options.config?.stats        ?? {}) },
+  };
+
   const notion = new Client({ auth: notionToken });
   const logPath = initSyncLog();
   syncLog(`SteamID: ${steamId} | Notion token: ${notionToken.slice(0, 8)}...`);
@@ -169,7 +189,7 @@ export async function syncSteamToNotion(
         getSteamLevel(steamId),
         getFriendCount(steamId),
         getPlayerBans(steamId),
-        getWishlist(steamId),
+        cfg.wishlist.enabled ? getWishlist(steamId) : Promise.resolve([]),
       ]);
 
     report(
@@ -232,23 +252,29 @@ export async function syncSteamToNotion(
       });
     }
 
-    // ── Step 3: Achievements for top 50 played games with stats ───────────
-    const gamesWithStats = ownedGames
-      .filter((g) => g.has_community_visible_stats && g.playtime_forever > 0)
-      .sort((a, b) => (b.rtime_last_played ?? 0) - (a.rtime_last_played ?? 0))
-      .slice(0, 50);
+    // ── Step 3: Achievements for played games with stats ─────────────────
+    const maxAchievementGames = cfg.achievements.mode === "all" ? 200 : 50;
+    const gamesWithStats = cfg.achievements.enabled
+      ? ownedGames
+          .filter((g) => g.has_community_visible_stats && g.playtime_forever > 0)
+          .sort((a, b) => (b.rtime_last_played ?? 0) - (a.rtime_last_played ?? 0))
+          .slice(0, maxAchievementGames)
+      : [];
 
-    report(`Récupération des succès pour ${gamesWithStats.length} jeux...`);
-    const achievementsMap = await fetchAchievementsForGames(
-      steamId,
-      gamesWithStats,
-      (msg) => report(msg)
-    );
+    if (cfg.achievements.enabled) {
+      report(`Récupération des succès pour ${gamesWithStats.length} jeux...`);
+    }
+    const achievementsMap = cfg.achievements.enabled
+      ? await fetchAchievementsForGames(steamId, gamesWithStats, (msg) => report(msg))
+      : new Map<number, { unlocked: number; total: number; entries: AchievementEntry[] }>();
 
     // ── Step 3b: DLC details via IStoreBrowseService ─────────────────────────
-    const gamesWithDlcIds = ownedGames
-      .filter((g) => (storeDetailsMap.get(g.appid)?.dlc?.length ?? 0) > 0)
-      .map((g) => g.appid);
+    const gamesWithDlcIds =
+      cfg.library.enabled && cfg.library.includeDLC
+        ? ownedGames
+            .filter((g) => (storeDetailsMap.get(g.appid)?.dlc?.length ?? 0) > 0)
+            .map((g) => g.appid)
+        : [];
     let dlcDetailsMap = new Map<number, DlcDetail[]>();
     if (gamesWithDlcIds.length > 0) {
       report(`Récupération des DLC pour ${gamesWithDlcIds.length} jeux...`);
@@ -260,29 +286,33 @@ export async function syncSteamToNotion(
     report("Récupération badges, amis, groupes, workshop...");
     const [playerBadges, rawFriends, workshopItems, groups] =
       await Promise.all([
-        getPlayerBadges(steamId),
-        getFriendList(steamId),
-        getWorkshopItems(steamId),
-        hasSteamapisKey()
-          ? getSteamapisGroups(steamId)
-          : getPlayerGroups(steamId),
+        cfg.badges.enabled   ? getPlayerBadges(steamId)  : Promise.resolve(null),
+        cfg.friends.enabled  ? getFriendList(steamId)    : Promise.resolve([]),
+        cfg.workshop.enabled ? getWorkshopItems(steamId) : Promise.resolve([]),
+        cfg.groups.enabled
+          ? (hasSteamapisKey() ? getSteamapisGroups(steamId) : getPlayerGroups(steamId))
+          : Promise.resolve([]),
       ]);
 
     // ── Step 4b: Inventory (separate — has its own pagination + rate limit) ─
-    report("Récupération de l'inventaire Steam...");
-    const inventoryItems = await getInventoryItems(steamId);
-    if (inventoryItems.length > 0) {
-      report(`${inventoryItems.length} objet(s) trouvé(s) dans l'inventaire.`);
-    } else {
-      report("Inventaire vide ou privé — ignoré.");
+    let inventoryItems: Awaited<ReturnType<typeof getInventoryItems>> = [];
+    if (cfg.inventory.enabled) {
+      report("Récupération de l'inventaire Steam...");
+      inventoryItems = await getInventoryItems(steamId);
+      if (inventoryItems.length > 0) {
+        report(`${inventoryItems.length} objet(s) trouvé(s) dans l'inventaire.`);
+      } else {
+        report("Inventaire vide ou privé — ignoré.");
+      }
     }
 
-    // ── Step 4b: In-game stats for recently played games ──────────────────
+    // ── Step 4c: In-game stats for recently played games ──────────────────
     const statsData: Array<{
       gameName: string;
       appId: number;
       stats: GameStatEntry[];
     }> = [];
+    if (cfg.stats.enabled) {
     const recentWithStats = recentGames.filter(
       (g) => g.has_community_visible_stats
     );
@@ -313,6 +343,7 @@ export async function syncSteamToNotion(
         report(`Statistiques récupérées pour ${statsData.length} jeux.`);
       }
     }
+    } // end cfg.stats.enabled
 
     if (groups.length > 0) report(`${groups.length} groupes Steam récupérés.`);
 
@@ -392,32 +423,39 @@ export async function syncSteamToNotion(
       ]);
 
     // ── Step 6: Sync library ───────────────────────────────────────────────
-    report("Synchronisation de la bibliothèque...");
-    const gamesCount = await syncGames(
-      notion,
-      libraryDbId,
-      ownedGames,
-      recentByAppId,
-      achievementsMap,
-      storeDetailsMap,
-      playerCountMap,
-      steamapisDetailsMap,
-      dlcDetailsMap,
-      (msg) => report(msg)
-    );
+    let gamesCount = 0;
+    if (cfg.library.enabled) {
+      report("Synchronisation de la bibliothèque...");
+      gamesCount = await syncGames(
+        notion,
+        libraryDbId,
+        ownedGames,
+        recentByAppId,
+        achievementsMap,
+        storeDetailsMap,
+        playerCountMap,
+        steamapisDetailsMap,
+        dlcDetailsMap,
+        cfg.library.coverImageType,
+        (msg) => report(msg)
+      );
+    }
 
     // ── Step 7: Sync achievements ──────────────────────────────────────────
-    report("Synchronisation des succès...");
-    const achievementsCount = await syncAchievements(
-      notion,
-      achievementsDbId,
-      achievementsMap,
-      (msg) => report(msg)
-    );
+    let achievementsCount = 0;
+    if (cfg.achievements.enabled) {
+      report("Synchronisation des succès...");
+      achievementsCount = await syncAchievements(
+        notion,
+        achievementsDbId,
+        achievementsMap,
+        (msg) => report(msg)
+      );
+    }
 
     // ── Step 8: Sync wishlist ──────────────────────────────────────────────
     let wishlistCount = 0;
-    if (wishlist.length > 0) {
+    if (cfg.wishlist.enabled && wishlist.length > 0) {
       report(
         `Synchronisation de la liste de souhaits (${wishlist.length} jeux)...`
       );
@@ -432,7 +470,7 @@ export async function syncSteamToNotion(
 
     // ── Step 9: Sync friends ───────────────────────────────────────────────
     let friendsCount = 0;
-    if (friends.length > 0) {
+    if (cfg.friends.enabled && friends.length > 0) {
       report(`Synchronisation des amis (${friends.length})...`);
       friendsCount = await syncFriends(
         notion,
@@ -444,9 +482,8 @@ export async function syncSteamToNotion(
 
     // ── Step 10: Sync badges ───────────────────────────────────────────────
     let badgesCount = 0;
-    if (playerBadges && playerBadges.badges.length > 0) {
+    if (cfg.badges.enabled && playerBadges && playerBadges.badges.length > 0) {
       report(`Synchronisation des badges (${playerBadges.badges.length})...`);
-      // Build appId → game name and icon maps for badge labeling
       const gameNameMap = new Map<number, string>([
         ...ownedGames.map((g): [number, string] => [g.appid, g.name]),
       ]);
@@ -468,7 +505,7 @@ export async function syncSteamToNotion(
 
     // ── Step 11: Sync inventory ────────────────────────────────────────────
     let inventoryCount = 0;
-    if (inventoryItems.length > 0) {
+    if (cfg.inventory.enabled && inventoryItems.length > 0) {
       report(`Synchronisation de l'inventaire (${inventoryItems.length} objets)...`);
       inventoryCount = await syncInventory(
         notion,
@@ -480,7 +517,7 @@ export async function syncSteamToNotion(
 
     // ── Step 12: Sync workshop ─────────────────────────────────────────────
     let workshopSyncCount = 0;
-    if (workshopItems.length > 0) {
+    if (cfg.workshop.enabled && workshopItems.length > 0) {
       report(`Synchronisation du Workshop (${workshopItems.length} éléments)...`);
       workshopSyncCount = await syncWorkshop(
         notion,
@@ -492,7 +529,7 @@ export async function syncSteamToNotion(
 
     // ── Step 14: Sync groups ───────────────────────────────────────────────
     let groupsCount = 0;
-    if (groups.length > 0) {
+    if (cfg.groups.enabled && groups.length > 0) {
       report(`Synchronisation des groupes Steam (${groups.length})...`);
       groupsCount = await syncGroups(notion, groupsDbId, groups, (msg) =>
         report(msg)
@@ -501,7 +538,7 @@ export async function syncSteamToNotion(
 
     // ── Step 15: Sync in-game stats ────────────────────────────────────────
     let statsCount = 0;
-    if (statsData.length > 0) {
+    if (cfg.stats.enabled && statsData.length > 0) {
       report(`Synchronisation des statistiques (${statsData.length} jeux)...`);
       statsCount = await syncStats(
         notion,
@@ -512,24 +549,27 @@ export async function syncSteamToNotion(
     }
 
     // ── Step 13: Profile page ──────────────────────────────────────────────
-    report("Mise à jour du profil...");
-    const profilePageId = await findOrCreateProfilePage(
-      notion,
-      mainPage.id,
-      existingProfilePageId
-    );
-    await updateProfilePage(notion, profilePageId, {
-      profile: steamProfile,
-      steamLevel,
-      friendCount,
-      bans,
-      ownedGames,
-      recentGames,
-      playerBadges,
-      wishlistCount: wishlist.length,
-      workshopCount: workshopItems.length,
-      groupsCount: groups.length,
-    });
+    let profilePageId = existingProfilePageId;
+    if (cfg.profile.enabled) {
+      report("Mise à jour du profil...");
+      profilePageId = await findOrCreateProfilePage(
+        notion,
+        mainPage.id,
+        existingProfilePageId
+      );
+      await updateProfilePage(notion, profilePageId, {
+        profile: steamProfile,
+        steamLevel,
+        friendCount,
+        bans,
+        ownedGames,
+        recentGames,
+        playerBadges,
+        wishlistCount: wishlist.length,
+        workshopCount: workshopItems.length,
+        groupsCount: groups.length,
+      });
+    } // end cfg.profile.enabled
 
     report(
       `Terminé ! ${gamesCount} jeux · ${achievementsCount} succès · ${wishlistCount} souhaits · ${friendsCount} amis · ${badgesCount} badges · ${inventoryCount} objets · ${workshopSyncCount} workshop · ${groupsCount} groupes · ${statsCount} stats`
@@ -566,6 +606,29 @@ export async function syncSteamToNotion(
     syncLog(`[ERREUR] ${message}`);
     closeSyncLog();
     return { success: false, error: message };
+  }
+}
+
+// ─── Cover image URL resolver ─────────────────────────────────────────────────
+
+function resolveCoverUrl(
+  type: import("@/lib/notionConfig").CoverImageType,
+  appId: number,
+  storeDetails?: AppDetails,
+  iconHash?: string
+): string {
+  switch (type) {
+    case "header":
+      return storeDetails?.header_image ?? getGameHeaderImageUrl(appId);
+    case "capsule":
+      return getGameCapsuleImageUrl(appId);
+    case "hero":
+      // hero image (library_hero.jpg) — fall back to header if unavailable
+      return storeDetails?.header_image ?? getGameHeroImageUrl(appId);
+    case "icon":
+      return iconHash ? getGameIconUrl(appId, iconHash) : getGameHeaderImageUrl(appId);
+    default:
+      return storeDetails?.header_image ?? getGameHeaderImageUrl(appId);
   }
 }
 
@@ -1063,6 +1126,7 @@ async function syncGames(
   playerCountMap: Map<number, number>,
   steamapisDetailsMap: Map<number, SteamapisAppDetails>,
   dlcDetailsMap: Map<number, DlcDetail[]>,
+  coverImageType: import("@/lib/notionConfig").CoverImageType,
   onProgress: (msg: string) => void
 ): Promise<number> {
   // Fetch all existing entries to build an appId → { pageId, hasGallery, ... } map
@@ -1118,8 +1182,8 @@ async function syncGames(
     );
 
     const properties = buildGameProperties(game, recent, ach, storeDetails, playerCount, steamapisDetails);
-    // Prefer header_image from Store API (new Akamai CDN) over constructed hero URL (old CDN, 404 for newer games)
-    const coverUrl = storeDetails?.header_image ?? getGameHeroImageUrl(game.appid);
+    // Pick cover URL based on per-user configuration
+    const coverUrl = resolveCoverUrl(coverImageType, game.appid, storeDetails, game.img_icon_url);
     syncLog(`[Game] appId=${game.appid} coverUrl=${coverUrl}`);
     const iconUrl = game.img_icon_url
       ? getGameIconUrl(game.appid, game.img_icon_url)
