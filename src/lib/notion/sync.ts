@@ -198,31 +198,26 @@ export async function syncSteamToNotion(
 
     const recentByAppId = new Map(recentGames.map((g) => [g.appid, g]));
 
-    // ── Step 2: Bulk Store API for ALL owned games + wishlist ──────────────
-    report("Récupération des métadonnées Store (tous les jeux)...");
-    const allAppIds = [
-      ...new Set([
-        ...ownedGames.map((g) => g.appid),
-        ...wishlist.map((w) => w.appid),
-      ]),
-    ];
-    const storeDetailsMap = await getBulkAppDetails(allAppIds);
-    report(`Métadonnées récupérées pour ${storeDetailsMap.size}/${allAppIds.length} jeux (log: ${logPath}).`);
-    // Log every game's store status for diagnosis
-    for (const id of allAppIds) {
-      const d = storeDetailsMap.get(id);
-      if (!d) {
-        syncLog(`[StoreMap] appId=${id} → ABSENT`);
-      } else if (!d.header_image) {
-        syncLog(`[StoreMap] appId=${id} name="${d.name}" → présent mais header_image ABSENT`);
-      }
+    // ── Step 2: Bulk Store API — only needed for library and/or wishlist ──
+    const needsStoreData = cfg.library.enabled || cfg.wishlist.enabled;
+    const storeDetailsMap = new Map<number, AppDetails>();
+    if (needsStoreData) {
+      report("Récupération des métadonnées Store (tous les jeux)...");
+      const allAppIds = [
+        ...new Set([
+          ...(cfg.library.enabled ? ownedGames.map((g) => g.appid) : []),
+          ...(cfg.wishlist.enabled ? wishlist.map((w) => w.appid) : []),
+        ]),
+      ];
+      const fetched = await getBulkAppDetails(allAppIds);
+      fetched.forEach((v, k) => storeDetailsMap.set(k, v));
+      report(`Métadonnées récupérées pour ${storeDetailsMap.size}/${allAppIds.length} jeux (log: ${logPath}).`);
+      syncLog(`[StoreMap] Jeux avec header_image: ${[...storeDetailsMap.values()].filter(d => d.header_image).length}/${storeDetailsMap.size}`);
     }
-    syncLog(`[StoreMap] Jeux avec header_image: ${[...storeDetailsMap.values()].filter(d => d.header_image).length}/${storeDetailsMap.size}`);
 
-    // ── Step 2b: Enriched app details via steamapis.com (optional) ─────────
-    // Cover games played in the last 30 days (not just Steam's 14-day window)
+    // ── Step 2b: Enriched app details via steamapis.com (library only) ─────
     const thirtyDaysAgo = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;
-    const steamapisAppIds = hasSteamapisKey()
+    const steamapisAppIds = cfg.library.enabled && hasSteamapisKey()
       ? [
           ...new Set([
             ...recentGames.map((g) => g.appid),
@@ -236,13 +231,13 @@ export async function syncSteamToNotion(
       steamapisAppIds.length > 0
         ? await getBulkSteamapisAppDetails(steamapisAppIds)
         : new Map<number, SteamapisAppDetails>();
-    if (hasSteamapisKey() && steamapisDetailsMap.size > 0) {
+    if (cfg.library.enabled && hasSteamapisKey() && steamapisDetailsMap.size > 0) {
       report(`Données enrichies steamapis.com pour ${steamapisDetailsMap.size} jeux.`);
     }
 
-    // ── Step 2c: Current player counts for recently played games ──────────
+    // ── Step 2c: Current player counts (library only) ─────────────────────
     const playerCountMap = new Map<number, number>();
-    if (recentGames.length > 0) {
+    if (cfg.library.enabled && recentGames.length > 0) {
       report("Récupération du nombre de joueurs actuels...");
       const counts = await Promise.all(
         recentGames.map((g) => getCurrentPlayerCount(g.appid).catch(() => 0))
@@ -355,71 +350,22 @@ export async function syncSteamToNotion(
     report("Préparation de la structure Notion...");
     const mainPage = await findOrCreateMainPage(notion, existingPageId);
 
+    const db = (enabled: boolean, existing: string | undefined, title: string, schema: Record<string, unknown>) =>
+      enabled
+        ? findOrCreateDatabase(notion, mainPage.id, existing, title, schema)
+        : Promise.resolve(existing ?? "");
+
     const [libraryDbId, achievementsDbId, wishlistDbId, friendsDbId, badgesDbId, inventoryDbId, workshopDbId, groupsDbId, statsDbId] =
       await Promise.all([
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingLibraryDbId,
-          "Bibliothèque Steam",
-          buildLibraryDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingAchievementsDbId,
-          "Succès",
-          buildAchievementsDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingWishlistDbId,
-          "Liste de souhaits",
-          buildWishlistDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingFriendsDbId,
-          "Amis",
-          buildFriendsDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingBadgesDbId,
-          "Badges Steam",
-          buildBadgesDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingInventoryDbId,
-          "Inventaire Steam",
-          buildInventoryDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingWorkshopDbId,
-          "Workshop Steam",
-          buildWorkshopDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingGroupsDbId,
-          "Groupes Steam",
-          buildGroupsDbSchema()
-        ),
-        findOrCreateDatabase(
-          notion,
-          mainPage.id,
-          existingStatsDbId,
-          "Statistiques",
-          buildStatsDbSchema()
-        ),
+        db(cfg.library.enabled,      existingLibraryDbId,      "Bibliothèque Steam", buildLibraryDbSchema()),
+        db(cfg.achievements.enabled, existingAchievementsDbId, "Succès",             buildAchievementsDbSchema()),
+        db(cfg.wishlist.enabled,     existingWishlistDbId,     "Liste de souhaits",  buildWishlistDbSchema()),
+        db(cfg.friends.enabled,      existingFriendsDbId,      "Amis",               buildFriendsDbSchema()),
+        db(cfg.badges.enabled,       existingBadgesDbId,       "Badges Steam",       buildBadgesDbSchema()),
+        db(cfg.inventory.enabled,    existingInventoryDbId,    "Inventaire Steam",   buildInventoryDbSchema()),
+        db(cfg.workshop.enabled,     existingWorkshopDbId,     "Workshop Steam",     buildWorkshopDbSchema()),
+        db(cfg.groups.enabled,       existingGroupsDbId,       "Groupes Steam",      buildGroupsDbSchema()),
+        db(cfg.stats.enabled,        existingStatsDbId,        "Statistiques",       buildStatsDbSchema()),
       ]);
 
     // ── Step 6: Sync library ───────────────────────────────────────────────
@@ -718,50 +664,83 @@ async function findOrCreateDatabase(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   properties: Record<string, any>
 ): Promise<string> {
-  // Try stored ID
+  // Try stored ID — it may be a data source ID (recent syncs) or a database
+  // container ID (older syncs).  Check both.
   if (existingId) {
+    // Case A: existingId is already a data source ID (most recent syncs)
     try {
-      const db = await notion.databases.retrieve({
-        database_id: existingId,
-      });
-      if (!(db as { archived?: boolean }).archived) {
-        // Add any missing properties (schema evolution)
-        await addMissingDatabaseProperties(notion, db.id, properties);
-        return db.id;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const ds = await notion.dataSources.retrieve({ data_source_id: existingId }) as any;
+      if (!ds.archived && !ds.in_trash) {
+        await addMissingDatabaseProperties(notion, ds.id, properties);
+        return ds.id;
       }
     } catch {
-      // Database not found — fall through
+      // not a valid data source ID — try as database container ID below
+    }
+
+    // Case B: existingId is a database container ID (older syncs / stale IDs)
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const db = await notion.databases.retrieve({ database_id: existingId }) as any;
+      if (!db.archived && !db.in_trash) {
+        const dsId: string | undefined = db.data_sources?.[0]?.id;
+        if (dsId) {
+          await addMissingDatabaseProperties(notion, dsId, properties);
+          return dsId;
+        }
+        // Container exists but has no data source — fall through to create
+      }
+    } catch {
+      // fall through
     }
   }
 
-  // Search for existing database under this parent
+  // Search for existing data source under this parent
   const search = await notion.search({
     query: title,
-    filter: { property: "object", value: "database" },
+    filter: { property: "object", value: "data_source" },
   });
   for (const result of search.results) {
-    if (result.object !== "database") continue;
+    if (result.object !== "data_source") continue;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const db = result as any;
-    if (db.archived) continue;
-    if (db.parent?.page_id === parentPageId) {
+    const ds = result as any;
+    if (ds.archived || ds.in_trash) continue;
+    if (ds.database_parent?.page_id === parentPageId) {
       const text: string =
-        db.title?.map((t: { plain_text: string }) => t.plain_text).join("") ??
+        ds.title?.map((t: { plain_text: string }) => t.plain_text).join("") ??
         "";
       if (text.includes(title)) {
-        await addMissingDatabaseProperties(notion, db.id, properties);
-        return db.id;
+        await addMissingDatabaseProperties(notion, ds.id, properties);
+        return ds.id;
       }
     }
   }
 
-  // Create the database
+  // Create the database container, then ensure a data source with the full schema exists
   const db = await notion.databases.create({
     parent: { type: "page_id", page_id: parentPageId },
     title: [{ type: "text", text: { content: title } }],
-    properties,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    initial_data_source: { properties } as any,
   });
-  return db.id;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const existingDsId: string | undefined = (db as any).data_sources?.[0]?.id;
+  if (existingDsId) {
+    // initial_data_source created the schema — ensure nothing is missing
+    await addMissingDatabaseProperties(notion, existingDsId, properties);
+    return existingDsId;
+  }
+  // Notion didn't auto-create a data source (initial_data_source silently ignored) —
+  // create one explicitly with the full schema
+  const ds = await notion.dataSources.create({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    parent: { type: "database_id", database_id: db.id } as any,
+    title: [{ type: "text", text: { content: title } }],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    properties: properties as any,
+  });
+  return ds.id;
 }
 
 async function findOrCreateProfilePage(
@@ -1242,7 +1221,7 @@ async function syncGames(
     } else {
       const created = (await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           cover: { type: "external", external: { url: coverUrl } },
           ...(iconUrl
             ? { icon: { type: "external", external: { url: iconUrl } } }
@@ -1496,10 +1475,14 @@ async function syncGameDlcDatabase(
 
   if (dbId) {
     try {
-      const db = await notionRetry(() =>
-        notion.databases.retrieve({ database_id: dbId! })
-      );
-      if ((db as { archived?: boolean }).archived) dbId = undefined;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const db = await notionRetry(() => notion.databases.retrieve({ database_id: dbId! })) as any;
+      const dsId: string | undefined = db.data_sources?.[0]?.id;
+      if (db.archived || db.in_trash || !dsId) {
+        dbId = undefined; // broken or gone — recreate
+      } else {
+        dbId = dsId; // use the real data source ID
+      }
     } catch {
       dbId = undefined;
     }
@@ -1511,10 +1494,27 @@ async function syncGameDlcDatabase(
         parent: { type: "page_id", page_id: gamePageId },
         is_inline: true,
         title: [{ type: "text", text: { content: "DLC" } }],
-        properties: buildDlcDbSchema(),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        initial_data_source: { properties: buildDlcDbSchema() } as any,
       })
     );
-    dbId = db.id;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const dlcDsId: string | undefined = (db as any).data_sources?.[0]?.id;
+    if (dlcDsId) {
+      dbId = dlcDsId;
+    } else {
+      // Explicitly create data source if initial_data_source was ignored
+      const ds = await notionRetry(() =>
+        notion.dataSources.create({
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          parent: { type: "database_id", database_id: db.id } as any,
+          title: [{ type: "text", text: { content: "DLC" } }],
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          properties: buildDlcDbSchema() as any,
+        })
+      );
+      dbId = ds.id;
+    }
   } else {
     // Ensure new columns exist in case schema was extended
     await addMissingDatabaseProperties(notion, dbId, buildDlcDbSchema());
@@ -1547,7 +1547,7 @@ async function syncGameDlcDatabase(
     } else {
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId! },
+          parent: { type: "data_source_id", data_source_id: dbId! },
           properties: props,
           ...(coverUrl ? { cover: { type: "external", external: { url: coverUrl } } } : {}),
         })
@@ -1555,7 +1555,7 @@ async function syncGameDlcDatabase(
     }
   });
 
-  return dbId;
+  return dbId!;
 }
 
 function buildGameImageBlocks(appId: number, store?: AppDetails, iconHash?: string, dlcItems?: DlcItem[]): BlockObjectRequest[] {
@@ -1977,7 +1977,7 @@ async function syncAchievements(
 
     await notionRetry(() =>
       notion.pages.create({
-        parent: { database_id: dbId },
+        parent: { type: "data_source_id", data_source_id: dbId },
         ...(pageIconUrl
           ? { icon: { type: "external", external: { url: pageIconUrl } } }
           : {}),
@@ -2504,7 +2504,7 @@ async function syncWishlist(
     } else {
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           cover: { type: "external", external: { url: coverUrl } },
           icon: { type: "external", external: { url: iconUrl } },
           properties,
@@ -2593,7 +2593,7 @@ async function syncFriends(
     } else {
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           ...(avatarUrl
             ? {
                 cover: { type: "external", external: { url: avatarUrl } },
@@ -2707,17 +2707,15 @@ async function syncBadges(
     const badgeType = isGameBadge ? "Jeu" : "Système";
     const isFoil = (badge.border_color ?? 0) > 0;
 
-    // Badge icon: Economy CDN URL from asset info, fallback to game icon or system badge CDN
+    // Badge icon: Economy CDN URL from asset info, fallback to Steam badge CDN URL
     let imageUrl: string | null = null;
     const iconHash = assetInfo?.icon_url || assetInfo?.icon_url_large;
     if (iconHash) {
       imageUrl = getBadgeIconCdnUrl(iconHash);
     } else if (isGameBadge && badge.appid) {
-      // Fallback: use the game's small icon as the badge page icon
-      const gameImgHash = gameIconMap.get(badge.appid);
-      if (gameImgHash) {
-        imageUrl = getGameIconUrl(badge.appid, gameImgHash);
-      }
+      // Fallback: use the Steam Community badge image for this game at the correct level
+      const suffix = isFoil ? "foilbadge" : `badge${badge.level > 1 ? `_${badge.level}` : ""}`;
+      imageUrl = `https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/${badge.appid}/${suffix}.png`;
     } else if (!isGameBadge) {
       imageUrl = `https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/badges/${badge.badgeid}/${badge.level}.png`;
     }
@@ -2807,7 +2805,7 @@ async function syncBadges(
         : [];
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           ...(coverUrl
             ? { cover: { type: "external", external: { url: coverUrl } } }
             : {}),
@@ -2972,7 +2970,7 @@ async function syncInventory(
     } else {
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           cover: { type: "external", external: { url: item.icon_url } },
           icon: { type: "external", external: { url: item.icon_url } },
           properties,
@@ -3051,7 +3049,7 @@ async function syncWorkshop(
     } else {
       await notionRetry(() =>
         notion.pages.create({
-          parent: { database_id: dbId },
+          parent: { type: "data_source_id", data_source_id: dbId },
           cover: { type: "external", external: { url: coverUrl } },
           properties,
         })
@@ -3101,7 +3099,7 @@ async function syncGroups(
       );
     } else {
       await notionRetry(() =>
-        notion.pages.create({ parent: { database_id: dbId }, properties })
+        notion.pages.create({ parent: { type: "data_source_id", data_source_id: dbId }, properties })
       );
     }
     synced++;
@@ -3158,7 +3156,7 @@ async function syncStats(
         );
       } else {
         await notionRetry(() =>
-          notion.pages.create({ parent: { database_id: dbId }, properties })
+          notion.pages.create({ parent: { type: "data_source_id", data_source_id: dbId }, properties })
         );
       }
       total++;
@@ -3180,22 +3178,55 @@ async function addMissingDatabaseProperties(
   desiredSchema: Record<string, any>
 ): Promise<void> {
   try {
-    const db = await notion.databases.retrieve({ database_id: databaseId });
-    const existingKeys = new Set(Object.keys(db.properties));
+    const ds = await notion.dataSources.retrieve({ data_source_id: databaseId });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const newProperties: Record<string, any> = {};
-    for (const [key, value] of Object.entries(desiredSchema)) {
-      if (!existingKeys.has(key)) newProperties[key] = value;
+    const existing = ds.properties as Record<string, any>;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const updateProps: Record<string, any> = {};
+
+    // In Notion every data source has exactly ONE title property.
+    // When created fresh it's often called "Name".  If our schema defines a
+    // different name for the title column we must RENAME it first.
+    const existingTitleKey = Object.entries(existing)
+      .find(([, v]) => v?.type === "title")?.[0];
+    const desiredTitleKey = Object.entries(desiredSchema)
+      .find(([, v]) => typeof v === "object" && v !== null && "title" in v)?.[0];
+
+    // Track the set of names that will exist after the update
+    const effectiveKeys = new Set(Object.keys(existing));
+
+    if (
+      existingTitleKey &&
+      desiredTitleKey &&
+      existingTitleKey !== desiredTitleKey &&
+      !effectiveKeys.has(desiredTitleKey)
+    ) {
+      // Rename "Name" → desired title key (e.g. "Badge", "Jeu", …)
+      updateProps[existingTitleKey] = { name: desiredTitleKey, type: "title", title: {} };
+      effectiveKeys.delete(existingTitleKey);
+      effectiveKeys.add(desiredTitleKey);
     }
-    if (Object.keys(newProperties).length > 0) {
-      await notion.databases.update({
-        database_id: databaseId,
+
+    // Add every property that is not yet present
+    for (const [key, value] of Object.entries(desiredSchema)) {
+      // Skip the title column — handled above
+      const isTitle = typeof value === "object" && value !== null && "title" in value;
+      if (!isTitle && !effectiveKeys.has(key)) {
+        updateProps[key] = value;
+        effectiveKeys.add(key);
+      }
+    }
+
+    if (Object.keys(updateProps).length > 0) {
+      await notion.dataSources.update({
+        data_source_id: databaseId,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        properties: newProperties as any,
+        properties: updateProps as any,
       });
     }
-  } catch {
-    // Non-critical — schema migration failure must not abort the sync
+  } catch (err) {
+    // Non-critical — log but do not abort the sync
+    syncLog(`[WARN] addMissingDatabaseProperties(${databaseId}): ${(err as Error)?.message ?? err}`);
   }
 }
 
@@ -3211,8 +3242,8 @@ async function fetchAllDatabasePages(
 
   do {
     const response = await notionRetry(() =>
-      notion.databases.query({
-        database_id: databaseId,
+      notion.dataSources.query({
+        data_source_id: databaseId,
         page_size: 50,
         start_cursor: cursor,
       })
@@ -3281,3 +3312,4 @@ async function notionRetry<T>(fn: () => Promise<T>): Promise<T> {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+

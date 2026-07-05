@@ -728,58 +728,126 @@ export interface TradingCard {
 }
 
 /**
- * Fetch all trading cards available for a game via the Steam Community Market.
- * Uses the public market search render endpoint (no API key required).
- * Returns an empty array if the game has no trading cards or the request fails.
+ * Fetch all trading cards available for a game.
+ *
+ * Primary:  Steam Community Market search (item_class_2 = Trading Cards).
+ * Fallback: IStoreService/GetItemDefinitions (official, key required) so we
+ *           can still get class IDs and then resolve icons via GetAssetClassInfo.
+ *
+ * Returns an empty array if the game has no trading cards or all requests fail.
  */
 export async function getTradingCardsForApp(appId: number): Promise<TradingCard[]> {
+  // ── Primary: Community Market search ─────────────────────────────────────
   try {
-    // category_753_Game[]=tag_app_{appId}  selects cards for this game
-    // category_753_item_class[]=tag_item_class_2  filters to Trading Cards only
+    // Do not encode brackets — Steam's render endpoint requires the raw array syntax.
     const url =
       `https://steamcommunity.com/market/search/render/` +
       `?appid=753` +
-      `&category_753_Game%5B%5D=tag_app_${appId}` +
-      `&category_753_item_class%5B%5D=tag_item_class_2` +
-      `&count=100&format=json&l=english`;
+      `&category_753_Game[]=tag_app_${appId}` +
+      `&category_753_item_class[]=tag_item_class_2` +
+      `&norender=1&count=100&l=english`;
 
     const res = await fetch(url, {
       cache: "no-store",
-      headers: { "User-Agent": "SteamTrackerNotion/1.0" },
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; SteamSyncNotion/1.0)",
+        Accept: "application/json",
+      },
     });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        success: boolean;
+        results?: Array<{
+          name: string;
+          hash_name?: string;
+          asset_description?: {
+            classid: string;
+            icon_url: string;
+            name?: string;
+            market_name?: string;
+            market_hash_name?: string;
+          };
+        }>;
+      };
+      if (data.success && data.results && data.results.length > 0) {
+        const cards = data.results
+          .filter((r) => r.asset_description?.classid && r.asset_description.icon_url)
+          .map((r) => ({
+            classid: r.asset_description!.classid,
+            name:
+              r.asset_description!.market_name ??
+              r.asset_description!.name ??
+              r.name,
+            icon_url: r.asset_description!.icon_url,
+            market_hash_name:
+              r.asset_description!.market_hash_name ??
+              r.hash_name ??
+              r.name,
+          }));
+        if (cards.length > 0) return cards;
+      }
+    }
+  } catch {
+    // fall through to secondary
+  }
+
+  // ── Secondary: IGameServersService economy item lookup ────────────────────
+  // GetAssetClassInfo requires knowing class IDs up front.  We derive them
+  // through GetAssetPrices (appid 753) which lists all tradable items, then
+  // filter by game tag and item class 2.
+  try {
+    const priceUrl = new URL(`${STEAM_API_BASE}/ISteamEconomy/GetAssetPrices/v1/`);
+    priceUrl.searchParams.set("key", key());
+    priceUrl.searchParams.set("appid", "753");
+    priceUrl.searchParams.set("currency", "1");
+    priceUrl.searchParams.set("language", "english");
+
+    const res = await fetch(priceUrl.toString(), { cache: "no-store" });
     if (!res.ok) return [];
 
     const data = (await res.json()) as {
-      success: boolean;
-      results?: Array<{
-        name: string;
-        hash_name?: string;
-        asset_description?: {
+      result?: {
+        success?: boolean;
+        assets?: Array<{
           classid: string;
-          icon_url: string;
           name?: string;
-          market_name?: string;
-          market_hash_name?: string;
-        };
-      }>;
+          tags?: Record<string, string>;
+        }>;
+      };
     };
 
-    if (!data.success || !data.results?.length) return [];
+    if (!data.result?.success || !data.result.assets) return [];
 
-    return data.results
-      .filter((r) => r.asset_description?.classid && r.asset_description.icon_url)
-      .map((r) => ({
-        classid: r.asset_description!.classid,
-        name:
-          r.asset_description!.market_name ??
-          r.asset_description!.name ??
-          r.name,
-        icon_url: r.asset_description!.icon_url,
-        market_hash_name:
-          r.asset_description!.market_hash_name ??
-          r.hash_name ??
-          r.name,
-      }));
+    // Keep only trading cards (item_class=2) for this game (appid tag)
+    const tag_app = `tag_app_${appId}`;
+    const tag_class = "2"; // Trading Card
+    const classIds = data.result.assets
+      .filter((a) => {
+        if (!a.tags) return false;
+        const isCard = Object.values(a.tags).includes(tag_class) ||
+                       a.tags["item_class"] === tag_class;
+        const isGame = Object.values(a.tags).includes(tag_app) ||
+                       a.tags["Game"] === tag_app;
+        return isCard && isGame;
+      })
+      .map((a) => a.classid);
+
+    if (classIds.length === 0) return [];
+
+    // Resolve icons via GetAssetClassInfo
+    const infoMap = await getBadgeAssetInfoBatch(classIds);
+    const cards: TradingCard[] = [];
+    for (const [classid, info] of infoMap) {
+      if (info.icon_url) {
+        cards.push({
+          classid,
+          name: info.name ?? classid,
+          icon_url: info.icon_url,
+          market_hash_name: info.name ?? classid,
+        });
+      }
+    }
+    return cards;
   } catch {
     return [];
   }
