@@ -2707,15 +2707,17 @@ async function syncBadges(
     const badgeType = isGameBadge ? "Jeu" : "Système";
     const isFoil = (badge.border_color ?? 0) > 0;
 
-    // Badge icon: Economy CDN URL from asset info, fallback to Steam badge CDN URL
+    // Badge icon: Economy CDN URL from asset info
     let imageUrl: string | null = null;
     const iconHash = assetInfo?.icon_url || assetInfo?.icon_url_large;
     if (iconHash) {
       imageUrl = getBadgeIconCdnUrl(iconHash);
     } else if (isGameBadge && badge.appid) {
-      // Fallback: use the Steam Community badge image for this game at the correct level
-      const suffix = isFoil ? "foilbadge" : `badge${badge.level > 1 ? `_${badge.level}` : ""}`;
-      imageUrl = `https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/${badge.appid}/${suffix}.png`;
+      // Fallback: game badge images use hash-based filenames — use the game icon instead
+      const gameIconHash = gameIconMap.get(badge.appid);
+      if (gameIconHash) {
+        imageUrl = getGameIconUrl(badge.appid, gameIconHash);
+      }
     } else if (!isGameBadge) {
       imageUrl = `https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/badges/${badge.badgeid}/${badge.level}.png`;
     }
@@ -2858,7 +2860,8 @@ function buildBadgeCardBlocks(
 
   for (const card of cards) {
     const isOwned = ownedNames.has(card.name);
-    const cardImageUrl = `https://cdn.cloudflare.steamstatic.com/economy/image/${card.icon_url}`;
+    // Use community subdomain (what Steam Community itself uses) with size suffix
+    const cardImageUrl = `https://community.cloudflare.steamstatic.com/economy/image/${card.icon_url}/330x0`;
     blocks.push({
       type: "image",
       image: {

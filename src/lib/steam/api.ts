@@ -400,7 +400,7 @@ export interface BadgeAssetInfo {
 
 /** Convert a Steam Economy icon_url hash to a full CDN URL (96×96). */
 export function getBadgeIconCdnUrl(iconUrlHash: string): string {
-  return `https://cdn.cloudflare.steamstatic.com/economy/image/${iconUrlHash}/96fx96f`;
+  return `https://community.cloudflare.steamstatic.com/economy/image/${iconUrlHash}/96fx96f`;
 }
 
 /**
