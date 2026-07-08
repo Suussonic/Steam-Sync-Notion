@@ -53,6 +53,15 @@ export interface StatsConfig {
   enabled: boolean;
 }
 
+export interface CommunityItemsConfig {
+  enabled: boolean;
+  /**
+   * Maximum number of games to fetch community items for.
+   * Prioritises games with most playtime. Default: 100.
+   */
+  maxGames: number;
+}
+
 export interface NotionSyncConfig {
   library: LibraryConfig;
   achievements: AchievementsConfig;
@@ -64,17 +73,19 @@ export interface NotionSyncConfig {
   workshop: WorkshopConfig;
   groups: GroupsConfig;
   stats: StatsConfig;
+  communityItems: CommunityItemsConfig;
 }
 
 export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
-  library:      { enabled: true,  coverImageType: "header", includeDLC: false },
-  achievements: { enabled: true,  mode: "recent" },
-  profile:      { enabled: true },
-  wishlist:     { enabled: true },
-  friends:      { enabled: true },
-  badges:       { enabled: true },
-  inventory:    { enabled: false },
-  workshop:     { enabled: true },
-  groups:       { enabled: true },
-  stats:        { enabled: true },
+  library:        { enabled: true,  coverImageType: "header", includeDLC: false },
+  achievements:   { enabled: true,  mode: "recent" },
+  profile:        { enabled: true },
+  wishlist:       { enabled: true },
+  friends:        { enabled: true },
+  badges:         { enabled: true },
+  inventory:      { enabled: false },
+  workshop:       { enabled: true },
+  groups:         { enabled: true },
+  stats:          { enabled: true },
+  communityItems: { enabled: true, maxGames: 100 },
 };

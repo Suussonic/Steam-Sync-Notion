@@ -14,7 +14,13 @@ interface Props {
 
 export default function NotionConfigModal({ initialConfig }: Props) {
   const [open, setOpen] = useState(false);
-  const [config, setConfig] = useState<NotionSyncConfig>(initialConfig);
+  // Merge with defaults so that new sections added after the config was saved
+  // are always present (avoids "Cannot read properties of undefined" on new fields).
+  const [config, setConfig] = useState<NotionSyncConfig>({
+    ...DEFAULT_NOTION_SYNC_CONFIG,
+    ...initialConfig,
+    communityItems: { ...DEFAULT_NOTION_SYNC_CONFIG.communityItems, ...(initialConfig.communityItems ?? {}) },
+  });
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "reset">("idle");
 
   // ── Helpers ──────────────────────────────────────────────────────────────
@@ -228,6 +234,29 @@ export default function NotionConfigModal({ initialConfig }: Props) {
                 enabled={config.stats.enabled}
                 onToggle={() => toggleSection("stats")}
               />
+
+              <SectionCard
+                emoji="🃏"
+                title="Objets de Communauté"
+                description="Cartes à échanger, fonds de profil, émoticônes et packs Booster disponibles pour chaque jeu."
+                enabled={config.communityItems.enabled}
+                onToggle={() => toggleSection("communityItems")}
+              >
+                <SubRow label="Nombre max de jeux">
+                  <select
+                    value={config.communityItems.maxGames}
+                    onChange={(e) =>
+                      setField("communityItems", "maxGames", Number(e.target.value))
+                    }
+                    className="bg-gray-700 border border-white/10 text-xs rounded-md px-2 py-1 text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  >
+                    <option value={25}>25 jeux (rapide)</option>
+                    <option value={50}>50 jeux</option>
+                    <option value={100}>100 jeux (défaut)</option>
+                    <option value={200}>200 jeux (lent)</option>
+                  </select>
+                </SubRow>
+              </SectionCard>
             </div>
 
             {/* Footer actions */}

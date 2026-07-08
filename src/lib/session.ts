@@ -28,6 +28,7 @@ export interface SessionData {
   notionWorkshopDbId?: string;
   notionGroupsDbId?: string;
   notionStatsDbId?: string;
+  notionCommunityItemsDbId?: string;
   lastSyncAt?: string;
   lastSyncStats?: { games: number; achievements: number };
   /** Per-user Notion sync configuration. Falls back to DEFAULT_NOTION_SYNC_CONFIG when absent. */

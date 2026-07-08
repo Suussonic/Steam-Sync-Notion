@@ -50,6 +50,7 @@ export async function POST(_request: NextRequest) {
           existingWorkshopDbId: session.notionWorkshopDbId,
           existingGroupsDbId: session.notionGroupsDbId,
           existingStatsDbId: session.notionStatsDbId,
+          existingCommunityItemsDbId: session.notionCommunityItemsDbId,
           config: session.notionSyncConfig ?? DEFAULT_NOTION_SYNC_CONFIG,
           onProgress: (message) => send({ type: "progress", message }),
         });
@@ -68,6 +69,7 @@ export async function POST(_request: NextRequest) {
             workshopDbId: result.workshopDbId,
             groupsDbId: result.groupsDbId,
             statsDbId: result.statsDbId,
+            communityItemsDbId: result.communityItemsDbId,
             profilePageId: result.profilePageId,
             gamesCount: result.gamesCount,
             achievementsCount: result.achievementsCount,
@@ -78,6 +80,7 @@ export async function POST(_request: NextRequest) {
             workshopCount: result.workshopCount,
             groupsCount: result.groupsCount,
             statsCount: result.statsCount,
+            communityItemsCount: result.communityItemsCount,
           });
         } else {
           send({ type: "error", message: result.error ?? "Erreur inconnue" });
@@ -125,6 +128,7 @@ export async function PATCH(request: NextRequest) {
     workshopDbId,
     groupsDbId,
     statsDbId,
+    communityItemsDbId,
     profilePageId,
     gamesCount,
     achievementsCount,
@@ -140,6 +144,7 @@ export async function PATCH(request: NextRequest) {
     workshopDbId?: string;
     groupsDbId?: string;
     statsDbId?: string;
+    communityItemsDbId?: string;
     profilePageId?: string;
     gamesCount?: number;
     achievementsCount?: number;
@@ -156,6 +161,7 @@ export async function PATCH(request: NextRequest) {
   if (workshopDbId) session.notionWorkshopDbId = workshopDbId;
   if (groupsDbId) session.notionGroupsDbId = groupsDbId;
   if (statsDbId) session.notionStatsDbId = statsDbId;
+  if (communityItemsDbId) session.notionCommunityItemsDbId = communityItemsDbId;
   if (profilePageId) session.notionProfilePageId = profilePageId;
   session.lastSyncAt = new Date().toISOString();
   if (gamesCount !== undefined && achievementsCount !== undefined) {

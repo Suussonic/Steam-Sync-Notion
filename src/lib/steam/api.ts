@@ -853,6 +853,197 @@ export async function getTradingCardsForApp(appId: number): Promise<TradingCard[
   }
 }
 
+// ─── Community items (Trading Cards, Backgrounds, Emoticons, Boosters, etc.) ─
+
+/** All tradable community item types on the Steam Community Market. */
+export type CommunityItemClass =
+  | "card"              // item_class_2 normal
+  | "foil_card"         // item_class_2 foil
+  | "background"        // item_class_3
+  | "emoticon"          // item_class_4
+  | "booster"           // item_class_5
+  | "profile_modifier"  // item_class_7
+  | "avatar_frame"      // item_class_8
+  | "chat_sticker"      // item_class_10
+  | "mini_background"   // item_class_14
+  | "animated_avatar";  // item_class_21
+
+export interface CommunityItem {
+  classid: string;
+  name: string;
+  /** Economy image hash — use with: https://community.cloudflare.steamstatic.com/economy/image/{hash}/330x0 */
+  icon_url: string;
+  market_hash_name: string;
+  type: CommunityItemClass;
+  /** Full market listing URL */
+  market_url: string;
+}
+
+/** Map from CommunityItemClass to Steam item_class tag value. */
+const COMMUNITY_ITEM_CLASS_TAG: Record<CommunityItemClass, string> = {
+  card:             "tag_item_class_2",
+  foil_card:        "tag_item_class_2",
+  background:       "tag_item_class_3",
+  emoticon:         "tag_item_class_4",
+  booster:          "tag_item_class_5",
+  profile_modifier: "tag_item_class_7",
+  avatar_frame:     "tag_item_class_8",
+  chat_sticker:     "tag_item_class_10",
+  mini_background:  "tag_item_class_14",
+  animated_avatar:  "tag_item_class_21",
+};
+
+/** Display label (French) for each community item type. */
+export const COMMUNITY_ITEM_TYPE_LABEL: Record<CommunityItemClass, string> = {
+  card:             "Carte à échanger",
+  foil_card:        "Carte Foil",
+  background:       "Fond de profil",
+  emoticon:         "Émoticône",
+  booster:          "Pack Booster",
+  profile_modifier: "Modificateur de profil",
+  avatar_frame:     "Cadre d'avatar",
+  chat_sticker:     "Sticker de chat",
+  mini_background:  "Mini fond de profil",
+  animated_avatar:  "Avatar animé",
+};
+
+/**
+ * Fetch all community items of a given type for a game from the Steam
+ * Community Market render endpoint (no API key required).
+ * Returns an empty array if the game has no items of that type.
+ */
+async function fetchCommunityItemsByClass(
+  appId: number,
+  itemClass: CommunityItemClass
+): Promise<CommunityItem[]> {
+  const classTag = COMMUNITY_ITEM_CLASS_TAG[itemClass];
+  // For foil cards add the cardborder_1 filter; for normal cards use cardborder_0
+  const borderFilter =
+    itemClass === "foil_card"
+      ? `&category_753_cardborder[]=tag_cardborder_1`
+      : itemClass === "card"
+      ? `&category_753_cardborder[]=tag_cardborder_0`
+      : "";
+
+  const url =
+    `https://steamcommunity.com/market/search/render/` +
+    `?appid=753` +
+    `&category_753_Game[]=tag_app_${appId}` +
+    `&category_753_item_class[]=${classTag}` +
+    borderFilter +
+    `&norender=1&count=100&l=english`;
+
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://steamcommunity.com/market/",
+      },
+    });
+    if (!res.ok) {
+      syncLog(`[Market] HTTP ${res.status} appId=${appId} type=${itemClass}`);
+      return [];
+    }
+    const data = (await res.json()) as {
+      success: boolean;
+      results?: Array<{
+        name: string;
+        hash_name?: string;
+        asset_description?: {
+          classid: string;
+          icon_url: string;
+          name?: string;
+          market_name?: string;
+          market_hash_name?: string;
+        };
+      }>;
+    };
+    if (!data.success || !data.results || data.results.length === 0) return [];
+
+    return data.results
+      .filter((r) => r.asset_description?.classid && r.asset_description.icon_url)
+      .map((r) => {
+        const hashName =
+          r.asset_description!.market_hash_name ??
+          r.hash_name ??
+          r.name;
+        return {
+          classid: r.asset_description!.classid,
+          name:
+            r.asset_description!.market_name ??
+            r.asset_description!.name ??
+            r.name,
+          icon_url: r.asset_description!.icon_url,
+          market_hash_name: hashName,
+          type: itemClass,
+          market_url: `https://steamcommunity.com/market/listings/753/${encodeURIComponent(hashName)}`,
+        };
+      });
+  } catch (err) {
+    syncLog(`[Market] Exception appId=${appId} type=${itemClass}: ${String(err)}`);
+    return [];
+  }
+}
+
+/**
+ * Fetch ALL community items for a single game.
+ * Types are fetched in small parallel groups (3 at a time) to avoid
+ * triggering Steam Market rate-limiting while still being reasonably fast.
+ */
+export async function getCommunityItemsForGame(
+  appId: number
+): Promise<CommunityItem[]> {
+  const types: CommunityItemClass[] = [
+    "card", "foil_card", "background", "emoticon", "booster",
+    "profile_modifier", "avatar_frame", "chat_sticker", "mini_background", "animated_avatar",
+  ];
+  const results: CommunityItem[] = [];
+  // Fetch in groups of 3 to stay under Steam's rate limit
+  for (let i = 0; i < types.length; i += 3) {
+    const group = types.slice(i, i + 3);
+    const batch = await Promise.all(group.map((t) => fetchCommunityItemsByClass(appId, t)));
+    results.push(...batch.flat());
+    if (i + 3 < types.length) await new Promise((r) => setTimeout(r, 400));
+  }
+  return results;
+}
+
+/**
+ * Fetch community items for multiple games in batches with rate-limiting.
+ * Only fetches for games where the store details indicate Trading Cards (category 29).
+ * Returns a Map of appId → CommunityItem[].
+ */
+export async function getBulkCommunityItems(
+  appIds: number[],
+  onProgress?: (msg: string) => void
+): Promise<Map<number, CommunityItem[]>> {
+  const result = new Map<number, CommunityItem[]>();
+  if (appIds.length === 0) return result;
+
+  const BATCH = 5;
+  let done = 0;
+  for (let i = 0; i < appIds.length; i += BATCH) {
+    const batch = appIds.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map((id) => getCommunityItemsForGame(id)));
+    batch.forEach((id, idx) => {
+      const items = results[idx];
+      if (items.length > 0) {
+        result.set(id, items);
+        syncLog(`[Market] appId=${id} — ${items.length} objets (${[...new Set(items.map(i => i.type))].join(", ")})`);
+      } else {
+        syncLog(`[Market] appId=${id} — 0 objets (pas de contenu communautaire ou API inaccessible)`);
+      }
+    });
+    done += batch.length;
+    onProgress?.(`Objets de communauté : ${done}/${appIds.length} jeux traités…`);
+    if (i + BATCH < appIds.length) await new Promise((r) => setTimeout(r, 1500));
+  }
+  return result;
+}
+
 // ─── Additional image URL helpers ─────────────────────────────────────────────
 
 /** Workshop item URL on Steam Community. */

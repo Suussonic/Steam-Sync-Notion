@@ -54,6 +54,8 @@ import {
   getCurrentPlayerCount,
   getUserStatsForGame,
   getDlcForApps,
+  getBulkCommunityItems,
+  COMMUNITY_ITEM_TYPE_LABEL,
   type OwnedGame,
   type RecentlyPlayedGame,
   type AppDetails,
@@ -68,6 +70,7 @@ import {
   type TradingCard,
   type GameStatEntry,
   type DlcDetail,
+  type CommunityItem,
 } from "@/lib/steam/api";
 
 import {
@@ -103,6 +106,7 @@ export interface SyncOptions {
   existingWorkshopDbId?: string;
   existingGroupsDbId?: string;
   existingStatsDbId?: string;
+  existingCommunityItemsDbId?: string;
   onProgress?: (message: string) => void;
   /** Per-user sync configuration. Falls back to DEFAULT_NOTION_SYNC_CONFIG when absent. */
   config?: NotionSyncConfig;
@@ -131,6 +135,8 @@ export interface SyncResult {
   workshopCount?: number;
   groupsCount?: number;
   statsCount?: number;
+  communityItemsCount?: number;
+  communityItemsDbId?: string;
   error?: string;
 }
 
@@ -154,6 +160,7 @@ export async function syncSteamToNotion(
     existingWorkshopDbId,
     existingGroupsDbId,
     existingStatsDbId,
+    existingCommunityItemsDbId,
     onProgress,
   } = options;
 
@@ -167,8 +174,9 @@ export async function syncSteamToNotion(
     badges:       { ...DEFAULT_NOTION_SYNC_CONFIG.badges,       ...(options.config?.badges       ?? {}) },
     inventory:    { ...DEFAULT_NOTION_SYNC_CONFIG.inventory,    ...(options.config?.inventory    ?? {}) },
     workshop:     { ...DEFAULT_NOTION_SYNC_CONFIG.workshop,     ...(options.config?.workshop     ?? {}) },
-    groups:       { ...DEFAULT_NOTION_SYNC_CONFIG.groups,       ...(options.config?.groups       ?? {}) },
-    stats:        { ...DEFAULT_NOTION_SYNC_CONFIG.stats,        ...(options.config?.stats        ?? {}) },
+    groups:         { ...DEFAULT_NOTION_SYNC_CONFIG.groups,       ...(options.config?.groups       ?? {}) },
+    stats:          { ...DEFAULT_NOTION_SYNC_CONFIG.stats,        ...(options.config?.stats        ?? {}) },
+    communityItems: { ...DEFAULT_NOTION_SYNC_CONFIG.communityItems, ...(options.config?.communityItems ?? {}) },
   };
 
   const notion = new Client({ auth: notionToken });
@@ -355,17 +363,18 @@ export async function syncSteamToNotion(
         ? findOrCreateDatabase(notion, mainPage.id, existing, title, schema)
         : Promise.resolve(existing ?? "");
 
-    const [libraryDbId, achievementsDbId, wishlistDbId, friendsDbId, badgesDbId, inventoryDbId, workshopDbId, groupsDbId, statsDbId] =
+    const [libraryDbId, achievementsDbId, wishlistDbId, friendsDbId, badgesDbId, inventoryDbId, workshopDbId, groupsDbId, statsDbId, communityItemsDbId] =
       await Promise.all([
-        db(cfg.library.enabled,      existingLibraryDbId,      "Bibliothèque Steam", buildLibraryDbSchema()),
-        db(cfg.achievements.enabled, existingAchievementsDbId, "Succès",             buildAchievementsDbSchema()),
-        db(cfg.wishlist.enabled,     existingWishlistDbId,     "Liste de souhaits",  buildWishlistDbSchema()),
-        db(cfg.friends.enabled,      existingFriendsDbId,      "Amis",               buildFriendsDbSchema()),
-        db(cfg.badges.enabled,       existingBadgesDbId,       "Badges Steam",       buildBadgesDbSchema()),
-        db(cfg.inventory.enabled,    existingInventoryDbId,    "Inventaire Steam",   buildInventoryDbSchema()),
-        db(cfg.workshop.enabled,     existingWorkshopDbId,     "Workshop Steam",     buildWorkshopDbSchema()),
-        db(cfg.groups.enabled,       existingGroupsDbId,       "Groupes Steam",      buildGroupsDbSchema()),
-        db(cfg.stats.enabled,        existingStatsDbId,        "Statistiques",       buildStatsDbSchema()),
+        db(cfg.library.enabled,        existingLibraryDbId,        "Bibliothèque Steam",          buildLibraryDbSchema()),
+        db(cfg.achievements.enabled,   existingAchievementsDbId,   "Succès",                      buildAchievementsDbSchema()),
+        db(cfg.wishlist.enabled,       existingWishlistDbId,       "Liste de souhaits",           buildWishlistDbSchema()),
+        db(cfg.friends.enabled,        existingFriendsDbId,        "Amis",                        buildFriendsDbSchema()),
+        db(cfg.badges.enabled,         existingBadgesDbId,         "Badges Steam",                buildBadgesDbSchema()),
+        db(cfg.inventory.enabled,      existingInventoryDbId,      "Inventaire Steam",            buildInventoryDbSchema()),
+        db(cfg.workshop.enabled,       existingWorkshopDbId,       "Workshop Steam",              buildWorkshopDbSchema()),
+        db(cfg.groups.enabled,         existingGroupsDbId,         "Groupes Steam",               buildGroupsDbSchema()),
+        db(cfg.stats.enabled,          existingStatsDbId,          "Statistiques",                buildStatsDbSchema()),
+        db(cfg.communityItems.enabled, existingCommunityItemsDbId, "Objets de Communauté Steam",  buildCommunityItemsDbSchema()),
       ]);
 
     // ── Step 6: Sync library ───────────────────────────────────────────────
@@ -494,6 +503,38 @@ export async function syncSteamToNotion(
       );
     }
 
+    // ── Step 16: Community items (all types: cards, fonds, émoticônes...) ─────
+    let communityItemsCount = 0;
+    if (cfg.communityItems.enabled) {
+      // Take top N games by playtime — do NOT filter by storeDetailsMap category
+      // (that filter was too restrictive and excluded many eligible games).
+      const gamesForCommunity = ownedGames
+        .filter((g) => g.playtime_forever > 0)
+        .sort((a, b) => b.playtime_forever - a.playtime_forever)
+        .slice(0, cfg.communityItems.maxGames)
+        .map((g) => g.appid);
+
+      if (gamesForCommunity.length > 0) {
+        report(`Récupération des objets de communauté pour ${gamesForCommunity.length} jeux (cartes, fonds, émoticônes, avatars...)...`);
+        const communityMap = await getBulkCommunityItems(gamesForCommunity, (msg) => report(msg));
+        const gameNameMap = new Map(ownedGames.map((g) => [g.appid, g.name]));
+        const totalItems = [...communityMap.values()].flat().length;
+        report(`${totalItems} objets trouvés pour ${communityMap.size} jeux — synchronisation en cours...`);
+        communityItemsCount = await syncCommunityItems(
+          notion,
+          communityItemsDbId,
+          communityMap,
+          gameNameMap,
+          (msg) => report(msg)
+        );
+        // Also embed blocks directly inside each game's library page
+        if (cfg.library.enabled && libraryDbId && communityMap.size > 0) {
+          report("Ajout des objets de communauté aux pages de jeux...");
+          await addCommunityBlocksToGamePages(notion, libraryDbId, communityMap, (msg) => report(msg));
+        }
+      }
+    }
+
     // ── Step 13: Profile page ──────────────────────────────────────────────
     let profilePageId = existingProfilePageId;
     if (cfg.profile.enabled) {
@@ -518,7 +559,7 @@ export async function syncSteamToNotion(
     } // end cfg.profile.enabled
 
     report(
-      `Terminé ! ${gamesCount} jeux · ${achievementsCount} succès · ${wishlistCount} souhaits · ${friendsCount} amis · ${badgesCount} badges · ${inventoryCount} objets · ${workshopSyncCount} workshop · ${groupsCount} groupes · ${statsCount} stats`
+      `Terminé ! ${gamesCount} jeux · ${achievementsCount} succès · ${wishlistCount} souhaits · ${friendsCount} amis · ${badgesCount} badges · ${inventoryCount} objets · ${workshopSyncCount} workshop · ${groupsCount} groupes · ${statsCount} stats · ${communityItemsCount} objets communauté`
     );
 
     closeSyncLog();
@@ -535,6 +576,7 @@ export async function syncSteamToNotion(
       workshopDbId,
       groupsDbId,
       statsDbId,
+      communityItemsDbId,
       profilePageId,
       gamesCount,
       achievementsCount,
@@ -545,6 +587,7 @@ export async function syncSteamToNotion(
       workshopCount: workshopSyncCount,
       groupsCount,
       statsCount,
+      communityItemsCount,
     };
   } catch (err) {
     const message =
@@ -839,6 +882,8 @@ function buildLibraryDbSchema() {
     "Galerie v3": { checkbox: {} },
     "Galerie v4": { checkbox: {} },
     "Galerie v5": { checkbox: {} },
+    "Communauté v1": { checkbox: {} },
+    "Nb objets communauté": { number: { format: "number" } },
     "DLC DB": { rich_text: {} },
   };
 }
@@ -1032,6 +1077,33 @@ function buildStatsDbSchema() {
     "App ID": { number: { format: "number" } },
     Valeur: { number: { format: "number" } },
     "Mis à jour": { date: {} },
+  };
+}
+
+function buildCommunityItemsDbSchema() {
+  return {
+    Nom: { title: {} },
+    Jeu: { rich_text: {} },
+    "App ID": { number: { format: "number" } },
+    Type: {
+      select: {
+        options: [
+          { name: "Carte à échanger",        color: "blue" },
+          { name: "Carte Foil",              color: "yellow" },
+          { name: "Fond de profil",          color: "purple" },
+          { name: "Émoticône",               color: "green" },
+          { name: "Pack Booster",            color: "orange" },
+          { name: "Modificateur de profil",  color: "pink" },
+          { name: "Cadre d'avatar",          color: "red" },
+          { name: "Sticker de chat",         color: "brown" },
+          { name: "Mini fond de profil",     color: "gray" },
+          { name: "Avatar animé",            color: "default" },
+        ],
+      },
+    },
+    "Image (URL)": { url: {} },
+    "Lien Marché": { url: {} },
+    "Page Jeu": { url: {} },
   };
 }
 
@@ -1470,21 +1542,34 @@ async function syncGameDlcDatabase(
   dlcItems: DlcItem[],
   existingDlcDbId?: string
 ): Promise<string> {
-  // 1. Find or create the DLC inline database
+  // 1. Find or create the DLC inline database.
+  //    The stored ID may be a data source ID (current format) OR a database
+  //    container ID (older syncs).  Try data source first, then container.
   let dbId = existingDlcDbId;
 
   if (dbId) {
+    // Case A: stored value is a data source ID (most common — new syncs)
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const db = await notionRetry(() => notion.databases.retrieve({ database_id: dbId! })) as any;
-      const dsId: string | undefined = db.data_sources?.[0]?.id;
-      if (db.archived || db.in_trash || !dsId) {
-        dbId = undefined; // broken or gone — recreate
-      } else {
-        dbId = dsId; // use the real data source ID
+      const ds = await notionRetry(() => notion.dataSources.retrieve({ data_source_id: dbId! })) as any;
+      if (ds.archived || ds.in_trash) {
+        dbId = undefined; // gone — recreate
       }
+      // dbId is already the data source ID — keep it
     } catch {
-      dbId = undefined;
+      // Not a valid data source ID — try as database container ID (legacy)
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const db = await notionRetry(() => notion.databases.retrieve({ database_id: dbId! })) as any;
+        const dsId: string | undefined = db.data_sources?.[0]?.id;
+        if (db.archived || db.in_trash || !dsId) {
+          dbId = undefined; // broken or gone — recreate
+        } else {
+          dbId = dsId; // promote to data source ID
+        }
+      } catch {
+        dbId = undefined; // neither format — recreate
+      }
     }
   }
 
@@ -3170,7 +3255,256 @@ async function syncStats(
   return total;
 }
 
-// ─── Schema migration ─────────────────────────────────────────────────────────
+// ─── Community items sync ─────────────────────────────────────────────────────
+
+async function syncCommunityItems(
+  notion: Client,
+  dbId: string,
+  communityMap: Map<number, CommunityItem[]>,
+  gameNameMap: Map<number, string>,
+  onProgress: (msg: string) => void
+): Promise<number> {
+  if (communityMap.size === 0) return 0;
+
+  // Flatten all items into one list with gameName attached
+  const allItems: Array<CommunityItem & { gameName: string }> = [];
+  for (const [appId, items] of communityMap) {
+    const gameName = gameNameMap.get(appId) ?? `App ${appId}`;
+    for (const item of items) {
+      allItems.push({ ...item, gameName });
+    }
+  }
+
+  if (allItems.length === 0) return 0;
+
+  // Build a reverse map: classid → appId for O(1) lookup during sync
+  const classIdToAppId = new Map<string, number>();
+  for (const [appId, items] of communityMap) {
+    for (const item of items) classIdToAppId.set(item.classid, appId);
+  }
+
+  // Fetch existing pages keyed by "appid::name"
+  const existing = await fetchAllDatabasePages(notion, dbId);
+  const existingByClassId = new Map<string, string>(); // classid → pageId
+  for (const page of existing) {
+    const nomProp = page.properties["Nom"];
+    const appIdProp = page.properties["App ID"];
+    // Key on classid stored via a rich_text "Class ID" field — but we don't
+    // store classid directly, so key on "appid::name" to allow cheap upserts.
+    const appId = appIdProp?.type === "number" ? (appIdProp.number ?? 0) : 0;
+    const name =
+      nomProp?.type === "title"
+        ? nomProp.title.map((t) => t.plain_text).join("")
+        : "";
+    if (appId && name) existingByClassId.set(`${appId}::${name}`, page.id);
+  }
+
+  let synced = 0;
+  await batchProcess(allItems, 5, 1200, async (item) => {
+    const typeLabel = COMMUNITY_ITEM_TYPE_LABEL[item.type];
+    const imageUrl = `https://community.cloudflare.steamstatic.com/economy/image/${item.icon_url}/330x0`;
+    const coverUrl = imageUrl;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const properties: Record<string, any> = {
+      Nom:           { title: [{ text: { content: item.name } }] },
+      Jeu:           { rich_text: [{ text: { content: item.gameName } }] },
+      Type:          { select: { name: typeLabel } },
+      "Image (URL)": { url: imageUrl },
+      "Lien Marché": { url: item.market_url },
+    };
+
+    const appId = classIdToAppId.get(item.classid) ?? 0;
+    if (appId) {
+      properties["App ID"]   = { number: appId };
+      properties["Page Jeu"] = { url: getStorePage(appId) };
+    }
+
+    const key = `${appId}::${item.name}`;
+    const existingPageId = existingByClassId.get(key);
+
+    if (existingPageId) {
+      await notionRetry(() =>
+        notion.pages.update({
+          page_id: existingPageId,
+          properties,
+          cover: { type: "external", external: { url: coverUrl } },
+        })
+      );
+    } else {
+      await notionRetry(() =>
+        notion.pages.create({
+          parent: { type: "data_source_id", data_source_id: dbId },
+          cover: { type: "external", external: { url: coverUrl } },
+          icon: { type: "external", external: { url: imageUrl } },
+          properties,
+        })
+      );
+    }
+    synced++;
+    if (synced % 50 === 0) onProgress(`${synced}/${allItems.length} objets de communauté synchronisés...`);
+  });
+
+  onProgress(`${synced} objets de communauté synchronisés.`);
+  return synced;
+}
+
+// ─── Community items: blocks embedded in game library pages ──────────────────
+
+const COMMUNITY_TYPE_EMOJI: Record<string, string> = {
+  card:             "🃏",
+  foil_card:        "✨",
+  background:       "🖼️",
+  emoticon:         "😊",
+  booster:          "📦",
+  profile_modifier: "🎨",
+  avatar_frame:     "🔲",
+  chat_sticker:     "💬",
+  mini_background:  "🗂️",
+  animated_avatar:  "🎭",
+};
+
+const COMMUNITY_TYPE_ORDER = [
+  "card", "foil_card", "background", "emoticon", "booster",
+  "profile_modifier", "avatar_frame", "chat_sticker", "mini_background", "animated_avatar",
+] as const;
+
+function buildCommunityItemBlocks(items: CommunityItem[]): BlockObjectRequest[] {
+  if (items.length === 0) return [];
+
+  // Group by type
+  const byType = new Map<string, CommunityItem[]>();
+  for (const item of items) {
+    if (!byType.has(item.type)) byType.set(item.type, []);
+    byType.get(item.type)!.push(item);
+  }
+
+  const blocks: BlockObjectRequest[] = [
+    {
+      type: "heading_3",
+      heading_3: {
+        rich_text: [{ type: "text", text: { content: `Objets de Communauté (${items.length})` } }],
+        color: "default",
+        is_toggleable: false,
+      },
+    },
+  ];
+
+  for (const type of COMMUNITY_TYPE_ORDER) {
+    const typeItems = byType.get(type);
+    if (!typeItems || typeItems.length === 0) continue;
+
+    const label = COMMUNITY_ITEM_TYPE_LABEL[type];
+    const emoji = COMMUNITY_TYPE_EMOJI[type] ?? "🃏";
+
+    blocks.push({
+      type: "heading_3",
+      heading_3: {
+        rich_text: [{ type: "text", text: { content: `${emoji} ${label} (${typeItems.length})` } }],
+        color: "default",
+        is_toggleable: false,
+      },
+    });
+
+    for (const item of typeItems) {
+      const imageUrl = `https://community.cloudflare.steamstatic.com/economy/image/${item.icon_url}/330x0`;
+      blocks.push({
+        type: "image",
+        image: {
+          type: "external",
+          external: { url: imageUrl },
+          caption: [
+            {
+              type: "text",
+              text: { content: item.name, link: { url: item.market_url } },
+              annotations: {
+                bold: false, italic: false, strikethrough: false,
+                underline: false, code: false, color: "default",
+              },
+            },
+          ],
+        },
+      });
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * For each game page in the library that has community items and hasn't been
+ * enriched yet ("Communauté v1" checkbox is false), append image blocks and
+ * mark the page as done.
+ */
+async function addCommunityBlocksToGamePages(
+  notion: Client,
+  libraryDbId: string,
+  communityMap: Map<number, CommunityItem[]>,
+  onProgress: (msg: string) => void
+): Promise<void> {
+  if (communityMap.size === 0) return;
+
+  const pages = await fetchAllDatabasePages(notion, libraryDbId);
+
+  // Only process pages whose appId is in communityMap and haven't been done yet
+  const toProcess = pages.filter((page) => {
+    const appIdProp = page.properties["App ID"];
+    if (appIdProp?.type !== "number" || !appIdProp.number) return false;
+    const communauteProp = page.properties["Communauté v1"];
+    if (communauteProp?.type === "checkbox" && communauteProp.checkbox) return false;
+    return communityMap.has(appIdProp.number);
+  });
+
+  if (toProcess.length === 0) return;
+  onProgress(`Enrichissement de ${toProcess.length} pages de jeux avec les objets de communauté...`);
+
+  let added = 0;
+  await batchProcess(toProcess, 3, 1000, async (page) => {
+    const appIdProp = page.properties["App ID"] as { type: "number"; number: number };
+    const appId = appIdProp.number;
+    const items = communityMap.get(appId)!;
+
+    const blocks = buildCommunityItemBlocks(items);
+    if (blocks.length === 0) return;
+
+    // Append in batches of 100 (Notion API limit) — catch errors per page so
+    // one bad page doesn’t abort the whole batch.
+    try {
+      for (let i = 0; i < blocks.length; i += 100) {
+        await notionRetry(() =>
+          notion.blocks.children.append({
+            block_id: page.id,
+            children: blocks.slice(i, i + 100) as BlockObjectRequest[],
+          })
+        );
+      }
+    } catch (err) {
+      syncLog(`[Community] appId=${appId} — ERREUR ajout blocs: ${String(err)}`);
+      return; // Skip flag update if blocks failed
+    }
+
+    // Mark page as done + update visible count — non-throwing:
+    // the property might not exist in the schema yet on the first sync.
+    try {
+      await notionRetry(() =>
+        notion.pages.update({
+          page_id: page.id,
+          properties: {
+            "Communauté v1": { checkbox: true },
+            "Nb objets communauté": { number: items.length },
+          },
+        })
+      );
+    } catch {
+      syncLog(`[Community] appId=${appId} — WARN: impossible de marquer Communauté v1`);
+    }
+
+    added++;
+    if (added % 10 === 0) onProgress(`${added}/${toProcess.length} pages enrichies...`);
+  });
+
+  onProgress(`${added} pages de jeux enrichies avec les objets de communauté.`);
+}
 
 // ─── Schema migration ─────────────────────────────────────────────────────────
 
