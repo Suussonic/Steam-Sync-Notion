@@ -10,6 +10,8 @@ export interface LibraryConfig {
   coverImageType: CoverImageType;
   /** Include sub-databases with DLC details for each game. */
   includeDLC: boolean;
+  /** Include community items (trading cards, backgrounds, emoticons…) on each game page. */
+  includeCommunityItems: boolean;
 }
 
 export interface AchievementsConfig {
@@ -77,7 +79,7 @@ export interface NotionSyncConfig {
 }
 
 export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
-  library:        { enabled: true,  coverImageType: "header", includeDLC: false },
+  library:        { enabled: true,  coverImageType: "header", includeDLC: false, includeCommunityItems: true },
   achievements:   { enabled: true,  mode: "recent" },
   profile:        { enabled: true },
   wishlist:       { enabled: true },
