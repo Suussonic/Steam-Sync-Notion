@@ -1,10 +1,10 @@
-import { type NextRequest, NextResponse } from "next/server";
-import { randomBytes } from "crypto";
-import { buildNotionAuthUrl } from "@/lib/notion/oauth";
-import { getSession } from "@/lib/session";
+import { NextResponse } from "next/server";
+import { randomBytes } from "node:crypto";
+import { buildNotionAuthUrl } from "@/lib/auth/notion-oauth";
+import { getSession } from "@/lib/auth/session";
 
-export async function GET(_request: NextRequest) {
-  // Génère un state aléatoire anti-CSRF et le stocke en session
+export async function GET() {
+  // Random anti-CSRF state, kept in the session and checked by the callback
   const state = randomBytes(16).toString("hex");
   const session = await getSession();
   session.notionOAuthState = state;

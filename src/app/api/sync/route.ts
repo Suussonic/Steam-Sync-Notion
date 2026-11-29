@@ -1,16 +1,20 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
+import { getSession, type SessionData } from "@/lib/auth/session";
 import { syncSteamToNotion } from "@/lib/notion/sync";
-import { DEFAULT_NOTION_SYNC_CONFIG } from "@/lib/notionConfig";
+import { resolveSyncConfig } from "@/lib/config/sync-config";
+import { getWorkspaceLink, saveWorkspaceLink } from "@/lib/notion/webhook/workspaces";
 
 /**
- * Allow up to 5 minutes — syncing a large Steam library takes time.
+ * Allow up to 5 minutes: syncing a large Steam library takes time.
  */
 export const maxDuration = 300;
 
+/** SteamIDs with a synchronisation in progress: a second run would only fight the first one. */
+const runningSyncs = new Set<string>();
+
 // ─── POST /api/sync — streams sync progress via Server-Sent Events ────────────
 
-export async function POST(_request: NextRequest) {
+export async function POST() {
   const session = await getSession();
 
   if (!session.isLoggedIn || !session.steamId || !session.notionToken) {
@@ -19,6 +23,11 @@ export async function POST(_request: NextRequest) {
       { status: 401 }
     );
   }
+  const { steamId, notionToken } = session;
+  if (runningSyncs.has(steamId)) {
+    return NextResponse.json({ error: "Une synchronisation est déjà en cours." }, { status: 409 });
+  }
+  runningSyncs.add(steamId);
 
   const encoder = new TextEncoder();
 
@@ -26,9 +35,7 @@ export async function POST(_request: NextRequest) {
     async start(controller) {
       const send = (data: Record<string, unknown>) => {
         try {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(data)}\n\n`)
-          );
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
         } catch {
           // Stream already closed
         }
@@ -36,8 +43,8 @@ export async function POST(_request: NextRequest) {
 
       try {
         const result = await syncSteamToNotion({
-          notionToken: session.notionToken!,
-          steamId: session.steamId!,
+          notionToken,
+          steamId,
           steamProfile: session.profile!,
           existingPageId: session.notionSyncPageId,
           existingLibraryDbId: session.notionLibraryDbId,
@@ -51,46 +58,17 @@ export async function POST(_request: NextRequest) {
           existingGroupsDbId: session.notionGroupsDbId,
           existingStatsDbId: session.notionStatsDbId,
           existingCommunityItemsDbId: session.notionCommunityItemsDbId,
-          config: session.notionSyncConfig ?? DEFAULT_NOTION_SYNC_CONFIG,
+          existingCommandsDbId: session.notionCommandsDbId,
+          config: resolveSyncConfig(session.notionSyncConfig),
           onProgress: (message) => send({ type: "progress", message }),
         });
 
-        if (result.success) {
-          send({
-            type: "done",
-            pageUrl: result.pageUrl,
-            pageId: result.pageId,
-            libraryDbId: result.libraryDbId,
-            achievementsDbId: result.achievementsDbId,
-            wishlistDbId: result.wishlistDbId,
-            friendsDbId: result.friendsDbId,
-            badgesDbId: result.badgesDbId,
-            inventoryDbId: result.inventoryDbId,
-            workshopDbId: result.workshopDbId,
-            groupsDbId: result.groupsDbId,
-            statsDbId: result.statsDbId,
-            communityItemsDbId: result.communityItemsDbId,
-            profilePageId: result.profilePageId,
-            gamesCount: result.gamesCount,
-            achievementsCount: result.achievementsCount,
-            wishlistCount: result.wishlistCount,
-            friendsCount: result.friendsCount,
-            badgesCount: result.badgesCount,
-            inventoryCount: result.inventoryCount,
-            workshopCount: result.workshopCount,
-            groupsCount: result.groupsCount,
-            statsCount: result.statsCount,
-            communityItemsCount: result.communityItemsCount,
-          });
-        } else {
-          send({ type: "error", message: result.error ?? "Erreur inconnue" });
-        }
+        if (result.success) send({ type: "done", ...result, success: undefined });
+        else send({ type: "error", message: result.error ?? "Erreur inconnue" });
       } catch (err) {
-        send({
-          type: "error",
-          message: err instanceof Error ? err.message : "Erreur inconnue",
-        });
+        send({ type: "error", message: err instanceof Error ? err.message : "Erreur inconnue" });
       } finally {
+        runningSyncs.delete(steamId);
         controller.close();
       }
     },
@@ -107,6 +85,27 @@ export async function POST(_request: NextRequest) {
 }
 
 // ─── PATCH /api/sync — persists page IDs into the session after sync ──────────
+// The session cookie cannot be written once the event stream has started, so the
+// browser sends the identifiers back when the run is over.
+
+const NOTION_ID = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+const NOTION_URL = /^https:\/\/([\w-]+\.)?notion\.(so|site)\//;
+
+const ID_FIELDS = {
+  pageId: "notionSyncPageId",
+  libraryDbId: "notionLibraryDbId",
+  achievementsDbId: "notionAchievementsDbId",
+  wishlistDbId: "notionWishlistDbId",
+  friendsDbId: "notionFriendsDbId",
+  badgesDbId: "notionBadgesDbId",
+  inventoryDbId: "notionInventoryDbId",
+  workshopDbId: "notionWorkshopDbId",
+  groupsDbId: "notionGroupsDbId",
+  statsDbId: "notionStatsDbId",
+  communityItemsDbId: "notionCommunityItemsDbId",
+  commandsDbId: "notionCommandsDbId",
+  profilePageId: "notionProfilePageId",
+} as const satisfies Record<string, keyof SessionData>;
 
 export async function PATCH(request: NextRequest) {
   const session = await getSession();
@@ -115,60 +114,34 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
-  const body = await request.json().catch(() => ({}));
-  const {
-    pageId,
-    pageUrl,
-    libraryDbId,
-    achievementsDbId,
-    wishlistDbId,
-    friendsDbId,
-    badgesDbId,
-    inventoryDbId,
-    workshopDbId,
-    groupsDbId,
-    statsDbId,
-    communityItemsDbId,
-    profilePageId,
-    gamesCount,
-    achievementsCount,
-  } = body as {
-    pageId?: string;
-    pageUrl?: string;
-    libraryDbId?: string;
-    achievementsDbId?: string;
-    wishlistDbId?: string;
-    friendsDbId?: string;
-    badgesDbId?: string;
-    inventoryDbId?: string;
-    workshopDbId?: string;
-    groupsDbId?: string;
-    statsDbId?: string;
-    communityItemsDbId?: string;
-    profilePageId?: string;
-    gamesCount?: number;
-    achievementsCount?: number;
-  };
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 
-  if (pageId) session.notionSyncPageId = pageId;
-  if (pageUrl) session.notionSyncPageUrl = pageUrl;
-  if (libraryDbId) session.notionLibraryDbId = libraryDbId;
-  if (achievementsDbId) session.notionAchievementsDbId = achievementsDbId;
-  if (wishlistDbId) session.notionWishlistDbId = wishlistDbId;
-  if (friendsDbId) session.notionFriendsDbId = friendsDbId;
-  if (badgesDbId) session.notionBadgesDbId = badgesDbId;
-  if (inventoryDbId) session.notionInventoryDbId = inventoryDbId;
-  if (workshopDbId) session.notionWorkshopDbId = workshopDbId;
-  if (groupsDbId) session.notionGroupsDbId = groupsDbId;
-  if (statsDbId) session.notionStatsDbId = statsDbId;
-  if (communityItemsDbId) session.notionCommunityItemsDbId = communityItemsDbId;
-  if (profilePageId) session.notionProfilePageId = profilePageId;
+  for (const [field, sessionKey] of Object.entries(ID_FIELDS)) {
+    const value = body[field];
+    if (typeof value === "string" && NOTION_ID.test(value)) session[sessionKey] = value;
+  }
+  if (typeof body.pageUrl === "string" && NOTION_URL.test(body.pageUrl)) session.notionSyncPageUrl = body.pageUrl;
+
   session.lastSyncAt = new Date().toISOString();
-  if (gamesCount !== undefined && achievementsCount !== undefined) {
-    session.lastSyncStats = { games: gamesCount, achievements: achievementsCount };
+  const { gamesCount, achievementsCount } = body;
+  if (Number.isFinite(gamesCount) && Number.isFinite(achievementsCount)) {
+    session.lastSyncStats = { games: Number(gamesCount), achievements: Number(achievementsCount) };
   }
 
   await session.save();
+
+  // Keep the automatic-commands link (if enabled) in step with the latest database id / token
+  if (session.notionWorkspaceId && session.notionToken && session.steamId) {
+    const link = await getWorkspaceLink(session.notionWorkspaceId).catch(() => null);
+    if (link) {
+      await saveWorkspaceLink({
+        workspaceId: session.notionWorkspaceId,
+        notionToken: session.notionToken,
+        steamId: session.steamId,
+        commandsDbId: session.notionCommandsDbId ?? "",
+      }).catch(() => undefined);
+    }
+  }
 
   return NextResponse.json({ ok: true });
 }

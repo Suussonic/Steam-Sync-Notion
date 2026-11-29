@@ -3,7 +3,11 @@
  * Covers all major player data endpoints.
  */
 
-import { syncLog } from "@/lib/logger";
+import { syncLog } from "@/lib/infra/logger";
+import { cached, peekCache, storeCache, HOUR, DAY, MINUTE } from "@/lib/infra/cache";
+import { createPacer, fetchJson, fetchRetry, mapLimit } from "@/lib/infra/http";
+import { getStoreItem, getStoreItems, storeItemToAppDetails, type StoreImage } from "@/lib/steam/store";
+import { consumeSteamApiCall } from "@/lib/steam/quota";
 
 const STEAM_API_BASE = "https://api.steampowered.com";
 
@@ -135,9 +139,8 @@ async function steamFetch<T>(
     url.searchParams.set(k, v);
   }
 
-  const res = await fetch(url.toString(), { cache: "no-store" });
-  if (!res.ok) return null;
-  return res.json() as Promise<T>;
+  consumeSteamApiCall();
+  return fetchJson<T>(url.toString());
 }
 
 // ─── Player data ─────────────────────────────────────────────────────────────
@@ -237,17 +240,19 @@ export async function getPlayerAchievements(
 export async function getGameAchievementSchema(
   appId: number
 ): Promise<Record<string, GameAchievementSchema>> {
-  const data = await steamFetch<{
-    game?: {
-      availableGameStats?: { achievements?: GameAchievementSchema[] };
-    };
-  }>("ISteamUserStats/GetSchemaForGame/v2/", {
-    appid: appId.toString(),
-    l: "english",
-  });
-  const achievements =
-    data?.game?.availableGameStats?.achievements ?? [];
-  return Object.fromEntries(achievements.map((a) => [a.name, a]));
+  return cached(`achievement-schema:${appId}`, DAY, async () => {
+    const data = await steamFetch<{
+      game?: {
+        availableGameStats?: { achievements?: GameAchievementSchema[] };
+      };
+    }>("ISteamUserStats/GetSchemaForGame/v2/", {
+      appid: appId.toString(),
+      l: "english",
+    });
+    if (!data) return null;
+    const achievements = data.game?.availableGameStats?.achievements ?? [];
+    return Object.fromEntries(achievements.map((a) => [a.name, a]));
+  }).then((schema) => schema ?? {});
 }
 
 /**
@@ -258,17 +263,20 @@ export async function getGameAchievementSchema(
 export async function getGlobalAchievementPercentages(
   appId: number
 ): Promise<Record<string, number>> {
-  const data = await steamFetch<{
-    achievementpercentages?: {
-      achievements?: Array<{ name: string; percent: number }>;
-    };
-  }>(
-    "ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/",
-    { gameid: appId.toString() },
-    false // no API key for this endpoint
-  );
-  const stats = data?.achievementpercentages?.achievements ?? [];
-  return Object.fromEntries(stats.map((s) => [s.name, s.percent]));
+  return cached(`achievement-percent:${appId}`, 6 * HOUR, async () => {
+    const data = await steamFetch<{
+      achievementpercentages?: {
+        achievements?: Array<{ name: string; percent: number }>;
+      };
+    }>(
+      "ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/",
+      { gameid: appId.toString() },
+      false // no API key for this endpoint
+    );
+    if (!data) return null;
+    const stats = data.achievementpercentages?.achievements ?? [];
+    return Object.fromEntries(stats.map((s) => [s.name, Number(s.percent)]));
+  }).then((percentages) => percentages ?? {});
 }
 
 // ─── Steam Store API ──────────────────────────────────────────────────────────
@@ -322,35 +330,59 @@ export interface AppDetails {
     highlight: boolean;
     webm?: { "480": string; max: string };
     mp4?: { "480": string; max: string };
+    hls_h264?: string;
+    dash_h264?: string;
   }>;
 }
 
-/** Browser-like headers to avoid HTTP 403/400 from Steam's Store API on server-side requests. */
+/** Request headers for the Store API (the User-Agent is added by fetchRetry). */
 const STORE_FETCH_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
   "Accept": "application/json, text/plain, */*",
   "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
 };
 
+/** Store appdetails allows roughly 200 requests / 5 min; after a 429 we back off for 60 s. */
+const storePacer = createPacer(600);
+const STORE_COOLDOWN_MS = 60_000;
+const STORE_MAX_BACKLOG_MS = 5_000;
+const APP_DETAILS_TTL = 3 * DAY;
+const MAX_LIVE_APP_DETAILS = 150;
+
 /**
- * Full game metadata from the Steam Store API (no API key required).
+ * Raw Store API call for one app. Returns `{ details }` (null when the store has
+ * no data for this app) or `{ rateLimited: true }` when Steam refused to answer.
+ */
+async function fetchAppDetailsOnce(
+  appId: number
+): Promise<{ details: AppDetails | null; rateLimited?: boolean; transient?: boolean }> {
+  const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=fr&l=french`;
+  if (storePacer.backlog() > STORE_MAX_BACKLOG_MS) return { details: null, rateLimited: true };
+  try {
+    const res = await fetchRetry(url, {
+      headers: STORE_FETCH_HEADERS,
+      pacer: storePacer,
+      retries: 0,
+    });
+    if (res.status === 429) {
+      storePacer.penalize(STORE_COOLDOWN_MS);
+      return { details: null, rateLimited: true };
+    }
+    if (!res.ok) return { details: null };
+    const data = (await res.json()) as Record<string, { success: boolean; data?: AppDetails }>;
+    const entry = data[appId.toString()];
+    return { details: entry?.success && entry.data ? entry.data : null };
+  } catch {
+    return { details: null, transient: true };
+  }
+}
+
+/**
+ * Full game metadata from the Steam Store API (no API key required, cached 12 h).
+ * Falls back to the batch store endpoint when appdetails is rate-limited.
  * Returns null if the game is not found or the API is unavailable.
  */
 export async function getAppDetails(appId: number): Promise<AppDetails | null> {
-  const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=fr&l=french`;
-  try {
-    const res = await fetch(url, { cache: "no-store", headers: STORE_FETCH_HEADERS });
-    if (!res.ok) return null;
-    const data = (await res.json()) as Record<
-      string,
-      { success: boolean; data?: AppDetails }
-    >;
-    const entry = data[appId.toString()];
-    if (!entry?.success || !entry.data) return null;
-    return entry.data;
-  } catch {
-    return null;
-  }
+  return (await getBulkAppDetails([appId])).get(appId) ?? null;
 }
 
 // ─── Badges & XP ─────────────────────────────────────────────────────────────
@@ -398,9 +430,17 @@ export interface BadgeAssetInfo {
   marketable?: boolean;
 }
 
+/**
+ * Full URL of a Steam economy image (trading cards, badges, inventory items).
+ * Uses the fastly host directly: the cloudflare hostnames answer with a 301 that Notion does not follow.
+ */
+export function getEconomyImageUrl(hash: string, size = "330x0"): string {
+  return `https://community.fastly.steamstatic.com/economy/image/${hash}/${size}`;
+}
+
 /** Convert a Steam Economy icon_url hash to a full CDN URL (96×96). */
 export function getBadgeIconCdnUrl(iconUrlHash: string): string {
-  return `https://community.cloudflare.steamstatic.com/economy/image/${iconUrlHash}/96fx96f`;
+  return getEconomyImageUrl(iconUrlHash, "96fx96f");
 }
 
 /**
@@ -531,10 +571,7 @@ export async function getWishlist(steamId: string): Promise<WishlistItem[]> {
     let page = 0;
     while (true) {
       const url = `https://store.steampowered.com/wishlist/profiles/${steamId}/wishlistdata/?p=${page}`;
-      const res = await fetch(url, {
-        cache: "no-store",
-        headers: { "User-Agent": "SteamTrackerNotion/1.0" },
-      });
+      const res = await fetchRetry(url, { retries: 1 });
       if (!res.ok) break;
       const raw = (await res.json()) as Record<string, unknown>;
       if (!raw || typeof raw !== "object") break;
@@ -606,6 +643,23 @@ export async function getCurrentPlayerCount(appId: number): Promise<number> {
 
 // ─── Workshop ─────────────────────────────────────────────────────────────────
 
+export interface NewsItem {
+  title: string;
+  url: string;
+  date: number; // unix timestamp
+}
+
+/** Latest news posts of a game (no API key required, cached 30 min). */
+export async function getSteamNews(appId: number, count = 3): Promise<NewsItem[]> {
+  return cached(`news:${appId}:${count}`, 30 * 60_000, async () => {
+    const data = await steamFetch<{
+      appnews?: { newsitems?: Array<{ title: string; url: string; date: number }> };
+    }>("ISteamNews/GetNewsForApp/v2/", { appid: appId.toString(), count: count.toString(), maxlength: "200" }, false);
+    if (!data) return null;
+    return (data.appnews?.newsitems ?? []).map((n) => ({ title: n.title, url: n.url, date: n.date }));
+  }).then((items) => items ?? []);
+}
+
 export interface WorkshopItem {
   publishedfileid: string;
   creator: string;
@@ -646,73 +700,80 @@ export async function getWorkshopItems(
 // ─── Bulk Store API ───────────────────────────────────────────────────────────
 
 /**
- * Fetch Store API metadata for many appIds concurrently (10 at a time).
- * No API key required. Returns a Map of appId → AppDetails.
- * Note: the multi-appid batch endpoint returns HTTP 400 — individual requests only.
+ * Fetch Store API metadata for many appIds. No API key required.
+ *
+ * 1. Fresh results come from the 12 h cache (re-syncs are near-instant).
+ * 2. Missing apps are fetched from appdetails (full data) at Steam's pace.
+ * 3. As soon as Steam rate-limits us — or an app has no appdetails entry — the
+ *    remaining apps are filled from the batch store endpoint (100 per request),
+ *    so every game still gets a name, header image, price and release date.
+ *    Such partial entries are cached for 1 h only, so later syncs upgrade them.
  */
 export async function getBulkAppDetails(
-  appIds: number[]
+  appIds: number[],
+  onProgress?: (msg: string) => void
 ): Promise<Map<number, AppDetails>> {
   const result = new Map<number, AppDetails>();
-  if (appIds.length === 0) return result;
+  const unique = [...new Set(appIds)];
+  if (unique.length === 0) return result;
 
-  syncLog(`[StoreAPI] getBulkAppDetails: ${appIds.length} jeux à récupérer`);
+  syncLog(`[StoreAPI] getBulkAppDetails: ${unique.length} jeux à récupérer`);
 
-  // Sequential with 800ms between requests stays under Steam's ~1.5 req/s rate limit.
-  // On 429: wait 60s then retry once; on second 429: skip and log.
-  const DELAY_MS = 800;
-  const RETRY_WAIT_MS = 60_000;
+  const cacheKey = (id: number) => `app-details:${id}`;
+  const toFetch: number[] = [];
+  const fallback: number[] = [];
 
-  let ok = 0, fail = 0;
+  await Promise.all(
+    unique.map(async (id) => {
+      const hit = await peekCache<AppDetails | false>(cacheKey(id));
+      if (hit) result.set(id, hit);
+      else if (hit === false) fallback.push(id);
+      else toFetch.push(id);
+    })
+  );
+  if (result.size > 0) syncLog(`[StoreAPI] ${result.size} jeux servis par le cache`);
 
-  for (let i = 0; i < appIds.length; i++) {
-    const appId = appIds[i];
-    const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=fr&l=french`;
-
-    let done = false;
-    for (let attempt = 0; attempt <= 1 && !done; attempt++) {
-      try {
-        const res = await fetch(url, { cache: "no-store", headers: STORE_FETCH_HEADERS });
-        if (res.ok) {
-          const data = (await res.json()) as Record<
-            string,
-            { success: boolean; data?: AppDetails }
-          >;
-          const entry = data[appId.toString()];
-          if (entry?.success && entry.data) {
-            result.set(appId, entry.data);
-            ok++;
-          } else {
-            fail++;
-            syncLog(`[StoreAPI] ÉCHEC appId=${appId} — success=${entry?.success ?? "absent"}`);
-          }
-          done = true;
-        } else if (res.status === 429 && attempt === 0) {
-          syncLog(`[StoreAPI] HTTP 429 appId=${appId} — attente ${RETRY_WAIT_MS / 1000}s puis retry`);
-          await new Promise((r) => setTimeout(r, RETRY_WAIT_MS));
-          // loop continues for retry
-        } else {
-          fail++;
-          syncLog(`[StoreAPI] HTTP ${res.status} appId=${appId}`);
-          done = true;
-        }
-      } catch (err) {
-        fail++;
-        syncLog(`[StoreAPI] Exception appId=${appId}: ${String(err)}`);
-        done = true;
-      }
+  let rateLimited = false;
+  let done = 0;
+  // Steam allows ~200 appdetails calls / 5 min: spend a bounded budget per sync and let the
+  // batch endpoint cover the rest — later syncs upgrade those games to full data.
+  const live = toFetch.slice(0, MAX_LIVE_APP_DETAILS);
+  fallback.push(...toFetch.slice(MAX_LIVE_APP_DETAILS));
+  await mapLimit(live, 3, async (id) => {
+    if (rateLimited) {
+      fallback.push(id);
+      return;
     }
-
-    if (i < appIds.length - 1) {
-      await new Promise((r) => setTimeout(r, DELAY_MS));
+    const { details, rateLimited: limited, transient } = await fetchAppDetailsOnce(id);
+    if (limited) {
+      rateLimited = true;
+      syncLog(`[StoreAPI] HTTP 429 — bascule sur l'API batch pour les jeux restants`);
+      fallback.push(id);
+    } else if (details) {
+      result.set(id, details);
+      storeCache(cacheKey(id), APP_DETAILS_TTL, details);
+    } else {
+      if (!transient) storeCache(cacheKey(id), APP_DETAILS_TTL, false);
+      fallback.push(id);
     }
+    done++;
+    if (done % 25 === 0) onProgress?.(`Métadonnées Store : ${done}/${live.length}…`);
+  });
+
+  if (fallback.length > 0) {
+    const items = await getStoreItems(fallback);
+    for (const [id, item] of items) {
+      if (!item.visible) continue;
+      const partial = storeItemToAppDetails(item);
+      result.set(id, partial);
+      storeCache(cacheKey(id), HOUR, partial);
+    }
+    syncLog(`[StoreAPI] API batch : ${items.size}/${fallback.length} jeux récupérés`);
   }
 
-  syncLog(`[StoreAPI] Terminé — OK=${ok}/${appIds.length}, ÉCHEC=${fail}`);
-  const missing = appIds.filter((id) => !result.has(id));
-  if (missing.length > 0) {
-    syncLog(`[StoreAPI] Jeux sans données: ${missing.join(", ")}`);
-  }
+  const missing = unique.filter((id) => !result.has(id));
+  syncLog(`[StoreAPI] Terminé — OK=${result.size}/${unique.length}, ÉCHEC=${missing.length}`);
+  if (missing.length > 0) syncLog(`[StoreAPI] Jeux sans données: ${missing.join(", ")}`);
   return result;
 }
 
@@ -722,7 +783,7 @@ export interface TradingCard {
   classid: string;
   /** Short display name, e.g. "Joe Musashi". */
   name: string;
-  /** Economy image hash — use with: https://cdn.cloudflare.steamstatic.com/economy/image/{hash} */
+  /** Economy image hash — use with getEconomyImageUrl(hash) */
   icon_url: string;
   market_hash_name: string;
 }
@@ -730,65 +791,24 @@ export interface TradingCard {
 /**
  * Fetch all trading cards available for a game.
  *
- * Primary:  Steam Community Market search (item_class_2 = Trading Cards).
- * Fallback: IStoreService/GetItemDefinitions (official, key required) so we
+ * Primary:  the user's public badge page for the game (needs a SteamID).
+ * Fallback: ISteamEconomy/GetAssetPrices (official, key required) so we
  *           can still get class IDs and then resolve icons via GetAssetClassInfo.
  *
  * Returns an empty array if the game has no trading cards or all requests fail.
  */
-export async function getTradingCardsForApp(appId: number): Promise<TradingCard[]> {
-  // ── Primary: Community Market search ─────────────────────────────────────
-  try {
-    // Do not encode brackets — Steam's render endpoint requires the raw array syntax.
-    const url =
-      `https://steamcommunity.com/market/search/render/` +
-      `?appid=753` +
-      `&category_753_Game[]=tag_app_${appId}` +
-      `&category_753_item_class[]=tag_item_class_2` +
-      `&norender=1&count=100&l=english`;
+export async function getTradingCardsForApp(appId: number, steamId?: string): Promise<TradingCard[]> {
+  return (await cached<TradingCard[] | null>(`trading-cards:${appId}:${steamId ? "page" : "api"}`, 24 * HOUR, async () => {
+    const cards = await fetchTradingCards(appId, steamId);
+    return cards.length > 0 ? cards : null;
+  })) ?? [];
+}
 
-    const res = await fetch(url, {
-      cache: "no-store",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; SteamSyncNotion/1.0)",
-        Accept: "application/json",
-      },
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {
-        success: boolean;
-        results?: Array<{
-          name: string;
-          hash_name?: string;
-          asset_description?: {
-            classid: string;
-            icon_url: string;
-            name?: string;
-            market_name?: string;
-            market_hash_name?: string;
-          };
-        }>;
-      };
-      if (data.success && data.results && data.results.length > 0) {
-        const cards = data.results
-          .filter((r) => r.asset_description?.classid && r.asset_description.icon_url)
-          .map((r) => ({
-            classid: r.asset_description!.classid,
-            name:
-              r.asset_description!.market_name ??
-              r.asset_description!.name ??
-              r.name,
-            icon_url: r.asset_description!.icon_url,
-            market_hash_name:
-              r.asset_description!.market_hash_name ??
-              r.hash_name ??
-              r.name,
-          }));
-        if (cards.length > 0) return cards;
-      }
-    }
-  } catch {
-    // fall through to secondary
+async function fetchTradingCards(appId: number, steamId?: string): Promise<TradingCard[]> {
+  // ── Primary: the game's public badge page ────────────────────────────────
+  if (steamId) {
+    const cards = await scrapeGameCards(steamId, appId, false);
+    if (cards && cards.length > 0) return cards;
   }
 
   // ── Secondary: IGameServersService economy item lookup ────────────────────
@@ -855,42 +875,43 @@ export async function getTradingCardsForApp(appId: number): Promise<TradingCard[
 
 // ─── Community items (Trading Cards, Backgrounds, Emoticons, Boosters, etc.) ─
 
-/** All tradable community item types on the Steam Community Market. */
+/** Community item types we can list for a game. */
 export type CommunityItemClass =
-  | "card"              // item_class_2 normal
-  | "foil_card"         // item_class_2 foil
-  | "background"        // item_class_3
-  | "emoticon"          // item_class_4
-  | "booster"           // item_class_5
-  | "profile_modifier"  // item_class_7
-  | "avatar_frame"      // item_class_8
-  | "chat_sticker"      // item_class_10
-  | "mini_background"   // item_class_14
-  | "animated_avatar";  // item_class_21
+  | "card"              // trading card
+  | "foil_card"         // foil trading card
+  | "background"        // community_item_class 3
+  | "emoticon"          // community_item_class 4
+  | "booster"           // community_item_class 5
+  | "profile_modifier"  // community_item_class 8
+  | "chat_sticker"      // community_item_class 11
+  | "mini_background"   // community_item_class 13
+  | "avatar_frame"      // community_item_class 14
+  | "animated_avatar";  // community_item_class 15
 
 export interface CommunityItem {
+  /** Stable identifier: Points Shop definition id, or "card:<appid>:<name>" for trading cards. */
   classid: string;
   name: string;
-  /** Economy image hash — use with: https://community.cloudflare.steamstatic.com/economy/image/{hash}/330x0 */
+  /** Image identifier (economy hash for cards, file name for Points Shop items). */
   icon_url: string;
+  /** Ready-to-use image URL — always prefer this over rebuilding one from `icon_url`. */
+  image_url: string;
   market_hash_name: string;
   type: CommunityItemClass;
-  /** Full market listing URL */
+  /** Market search / listing or Points Shop URL */
   market_url: string;
 }
 
-/** Map from CommunityItemClass to Steam item_class tag value. */
-const COMMUNITY_ITEM_CLASS_TAG: Record<CommunityItemClass, string> = {
-  card:             "tag_item_class_2",
-  foil_card:        "tag_item_class_2",
-  background:       "tag_item_class_3",
-  emoticon:         "tag_item_class_4",
-  booster:          "tag_item_class_5",
-  profile_modifier: "tag_item_class_7",
-  avatar_frame:     "tag_item_class_8",
-  chat_sticker:     "tag_item_class_10",
-  mini_background:  "tag_item_class_14",
-  animated_avatar:  "tag_item_class_21",
+/** Points Shop `community_item_class` → item type (cards are scraped separately). */
+const REWARD_CLASS_TYPE: Record<number, CommunityItemClass> = {
+  3: "background",
+  4: "emoticon",
+  5: "booster",
+  8: "profile_modifier",
+  11: "chat_sticker",
+  13: "mini_background",
+  14: "avatar_frame",
+  15: "animated_avatar",
 };
 
 /** Display label (French) for each community item type. */
@@ -907,141 +928,293 @@ export const COMMUNITY_ITEM_TYPE_LABEL: Record<CommunityItemClass, string> = {
   animated_avatar:  "Avatar animé",
 };
 
+/** Community pages answer HTTP 429 quickly — all callers share one pacer and back off together. */
+const communityPacer = createPacer(500);
+
+const COMMUNITY_HEADERS = {
+  "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+
 /**
- * Fetch all community items of a given type for a game from the Steam
- * Community Market render endpoint (no API key required).
- * Returns an empty array if the game has no items of that type.
+ * Trading cards of a game, read from its public "gamecards" badge page
+ * (the Market search endpoint they used to come from no longer exists).
+ * Returns null when the page could not be loaded.
  */
-async function fetchCommunityItemsByClass(
-  appId: number,
-  itemClass: CommunityItemClass
-): Promise<CommunityItem[]> {
-  const classTag = COMMUNITY_ITEM_CLASS_TAG[itemClass];
-  // For foil cards add the cardborder_1 filter; for normal cards use cardborder_0
-  const borderFilter =
-    itemClass === "foil_card"
-      ? `&category_753_cardborder[]=tag_cardborder_1`
-      : itemClass === "card"
-      ? `&category_753_cardborder[]=tag_cardborder_0`
-      : "";
-
+async function scrapeGameCards(steamId: string, appId: number, foil: boolean): Promise<TradingCard[] | null> {
   const url =
-    `https://steamcommunity.com/market/search/render/` +
-    `?appid=753` +
-    `&category_753_Game[]=tag_app_${appId}` +
-    `&category_753_item_class[]=${classTag}` +
-    borderFilter +
-    `&norender=1&count=100&l=english`;
-
+    `https://steamcommunity.com/profiles/${steamId}/gamecards/${appId}?l=english` +
+    (foil ? "&border=1" : "");
   try {
-    const res = await fetch(url, {
-      cache: "no-store",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://steamcommunity.com/market/",
-      },
+    const res = await fetchRetry(url, {
+      headers: COMMUNITY_HEADERS,
+      pacer: communityPacer,
+      retries: 3,
+      retryDelayMs: 3_000,
+      onRateLimit: () => syncLog(`[Community] HTTP 429 appId=${appId} cartes — nouvel essai après pause`),
     });
     if (!res.ok) {
-      syncLog(`[Market] HTTP ${res.status} appId=${appId} type=${itemClass}`);
-      return [];
+      syncLog(`[Community] HTTP ${res.status} appId=${appId} cartes${foil ? " foil" : ""}`);
+      return null;
     }
-    const data = (await res.json()) as {
-      success: boolean;
-      results?: Array<{
-        name: string;
-        hash_name?: string;
-        asset_description?: {
-          classid: string;
-          icon_url: string;
-          name?: string;
-          market_name?: string;
-          market_hash_name?: string;
-        };
-      }>;
-    };
-    if (!data.success || !data.results || data.results.length === 0) return [];
-
-    return data.results
-      .filter((r) => r.asset_description?.classid && r.asset_description.icon_url)
-      .map((r) => {
-        const hashName =
-          r.asset_description!.market_hash_name ??
-          r.hash_name ??
-          r.name;
-        return {
-          classid: r.asset_description!.classid,
-          name:
-            r.asset_description!.market_name ??
-            r.asset_description!.name ??
-            r.name,
-          icon_url: r.asset_description!.icon_url,
-          market_hash_name: hashName,
-          type: itemClass,
-          market_url: `https://steamcommunity.com/market/listings/753/${encodeURIComponent(hashName)}`,
-        };
+    const html = await res.text();
+    const cards: TradingCard[] = [];
+    // Each card is a "badge_card_set_card" block holding its image and its title
+    for (const block of html.split('class="badge_card_set_card').slice(1)) {
+      const hash = block.match(/economy\/image\/([^"/?]+)/)?.[1];
+      const titleHtml = block.match(/badge_card_set_title[^>]*>([\s\S]*?)<div class="badge_card_set_text ellipsis"/)?.[1];
+      const name = titleHtml
+        ?.replace(/<div class="badge_card_set_text_qty">[\s\S]*?<\/div>/g, "")
+        .replace(/<[^>]*>/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!hash || !name) continue;
+      const hashName = `${appId}-${name}${foil ? " (Foil)" : ""}`;
+      cards.push({
+        classid: `${foil ? "foil_card" : "card"}:${appId}:${name}`,
+        name,
+        icon_url: hash,
+        market_hash_name: hashName,
       });
+    }
+    return cards;
   } catch (err) {
-    syncLog(`[Market] Exception appId=${appId} type=${itemClass}: ${String(err)}`);
-    return [];
+    syncLog(`[Community] Exception appId=${appId} cartes: ${String(err)}`);
+    return null;
   }
 }
 
+interface RewardDefinition {
+  defid: number;
+  community_item_class: number;
+  active?: boolean;
+  community_item_data?: {
+    item_name?: string;
+    item_title?: string;
+    item_image_small?: string;
+    item_image_large?: string;
+  };
+}
+
+/** Backgrounds, emoticons, frames, stickers… of a game, from the Points Shop catalogue. */
+async function fetchRewardItems(appId: number): Promise<CommunityItem[] | null> {
+  return cached<CommunityItem[] | null>(`reward-items:${appId}`, 24 * HOUR, async () => {
+    const data = await steamFetch<{ response?: { definitions?: RewardDefinition[] } }>(
+      "ILoyaltyRewardsService/QueryRewardItems/v1/",
+      { input_json: JSON.stringify({ appids: [appId], count: 1000, language: "english" }) }
+    );
+    if (!data) return null; // request failed — do not cache
+
+    const items: CommunityItem[] = [];
+    for (const def of data.response?.definitions ?? []) {
+      const type = REWARD_CLASS_TYPE[def.community_item_class];
+      const file = def.community_item_data?.item_image_large ?? def.community_item_data?.item_image_small;
+      const name = def.community_item_data?.item_title ?? def.community_item_data?.item_name;
+      if (!type || !file || !name || def.active === false) continue;
+      items.push({
+        classid: String(def.defid),
+        name,
+        icon_url: file,
+        image_url: `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/items/${appId}/${file}`,
+        market_hash_name: name,
+        type,
+        market_url: `https://store.steampowered.com/points/shop/app/${appId}`,
+      });
+    }
+    return items;
+  });
+}
+
+function cardsToItems(cards: TradingCard[], foil: boolean): CommunityItem[] {
+  return cards.map((c) => ({
+    classid: c.classid,
+    name: c.name,
+    icon_url: c.icon_url,
+    image_url: getEconomyImageUrl(c.icon_url),
+    market_hash_name: c.market_hash_name,
+    type: foil ? "foil_card" : "card",
+    market_url: `https://steamcommunity.com/market/listings/753/${encodeURIComponent(c.market_hash_name)}`,
+  }));
+}
+
 /**
- * Fetch ALL community items for a single game.
- * Types are fetched in small parallel groups (3 at a time) to avoid
- * triggering Steam Market rate-limiting while still being reasonably fast.
+ * Fetch ALL community items for a single game: Points Shop items (one request)
+ * plus trading cards (normal + foil) for games that have them.
+ * `steamId` is needed for the cards (they come from the public badge page).
  */
 export async function getCommunityItemsForGame(
-  appId: number
+  appId: number,
+  steamId?: string
 ): Promise<CommunityItem[]> {
-  const types: CommunityItemClass[] = [
-    "card", "foil_card", "background", "emoticon", "booster",
-    "profile_modifier", "avatar_frame", "chat_sticker", "mini_background", "animated_avatar",
-  ];
-  const results: CommunityItem[] = [];
-  // Fetch in groups of 3 to stay under Steam's rate limit
-  for (let i = 0; i < types.length; i += 3) {
-    const group = types.slice(i, i + 3);
-    const batch = await Promise.all(group.map((t) => fetchCommunityItemsByClass(appId, t)));
-    results.push(...batch.flat());
-    if (i + 3 < types.length) await new Promise((r) => setTimeout(r, 400));
+  const results: CommunityItem[] = [...((await fetchRewardItems(appId)) ?? [])];
+
+  const store = await getStoreItem(appId).catch(() => null);
+  if (steamId && store?.hasTradingCards) {
+    for (const foil of [false, true]) {
+      const cards = await cached<TradingCard[] | null>(
+        `game-cards:${appId}:${foil ? "foil" : "normal"}`,
+        24 * HOUR,
+        () => scrapeGameCards(steamId, appId, foil)
+      );
+      if (cards) results.push(...cardsToItems(cards, foil));
+    }
   }
   return results;
 }
 
 /**
- * Fetch community items for multiple games in batches with rate-limiting.
- * Only fetches for games where the store details indicate Trading Cards (category 29).
- * Returns a Map of appId → CommunityItem[].
+ * Fetch community items for multiple games, 3 games at a time.
+ * Returns a Map of appId → CommunityItem[] (games without items are omitted).
  */
 export async function getBulkCommunityItems(
   appIds: number[],
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  steamId?: string
 ): Promise<Map<number, CommunityItem[]>> {
   const result = new Map<number, CommunityItem[]>();
   if (appIds.length === 0) return result;
 
-  const BATCH = 5;
+  // One batched request warms the store cache (needed to know which games have trading cards)
+  await getStoreItems(appIds).catch(() => undefined);
+
   let done = 0;
-  for (let i = 0; i < appIds.length; i += BATCH) {
-    const batch = appIds.slice(i, i + BATCH);
-    const results = await Promise.all(batch.map((id) => getCommunityItemsForGame(id)));
-    batch.forEach((id, idx) => {
-      const items = results[idx];
-      if (items.length > 0) {
-        result.set(id, items);
-        syncLog(`[Market] appId=${id} — ${items.length} objets (${[...new Set(items.map(i => i.type))].join(", ")})`);
-      } else {
-        syncLog(`[Market] appId=${id} — 0 objets (pas de contenu communautaire ou API inaccessible)`);
-      }
-    });
-    done += batch.length;
-    onProgress?.(`Objets de communauté : ${done}/${appIds.length} jeux traités…`);
-    if (i + BATCH < appIds.length) await new Promise((r) => setTimeout(r, 1500));
-  }
+  await mapLimit(appIds, 3, async (id) => {
+    const items = await getCommunityItemsForGame(id, steamId);
+    if (items.length > 0) {
+      result.set(id, items);
+      syncLog(`[Community] appId=${id} — ${items.length} objets (${[...new Set(items.map(i => i.type))].join(", ")})`);
+    } else {
+      syncLog(`[Community] appId=${id} — 0 objets (pas de contenu communautaire ou API inaccessible)`);
+    }
+    done++;
+    if (done % 5 === 0 || done === appIds.length) {
+      onProgress?.(`Objets de communauté : ${done}/${appIds.length} jeux traités…`);
+    }
+  });
   return result;
+}
+
+// ─── Game badges, market prices, Points Shop ──────────────────────────────────
+
+export interface GameBadge {
+  /** Empty when the user has no badge for this game yet. */
+  title: string;
+  level: number;
+  xp: number;
+  unlocked?: string;
+  icon?: string;
+}
+
+/** Current badge (normal or foil) of a user for a game, read from its public badge page. */
+export async function getGameBadge(steamId: string, appId: number, foil: boolean): Promise<GameBadge | null> {
+  return cached<GameBadge | null>(`game-badge:${steamId}:${appId}:${foil}`, 10 * MINUTE, async () => {
+    try {
+      const res = await fetchRetry(
+        `https://steamcommunity.com/profiles/${steamId}/gamecards/${appId}?l=english${foil ? "&border=1" : ""}`,
+        { headers: COMMUNITY_HEADERS, pacer: communityPacer, retries: 2, retryDelayMs: 3_000 }
+      );
+      if (!res.ok) return null;
+      const html = await res.text();
+      const title = html.match(/badge_info_title">([^<]+)</)?.[1]?.trim() ?? "";
+      const levelMatch = html.match(/Level (\d+), (\d+) XP/);
+      return {
+        title,
+        level: levelMatch ? Number(levelMatch[1]) : 0,
+        xp: levelMatch ? Number(levelMatch[2]) : 0,
+        unlocked: html.match(/badge_info_unlocked">\s*([^<]+?)\s*</)?.[1],
+        icon: html.match(/<img src="([^"]+)" class="badge_icon"/)?.[1],
+      };
+    } catch {
+      return null;
+    }
+  }, { persist: false }); // per-user data stays in memory only
+}
+
+/** Market prices answer HTTP 429 after ~20 requests a minute — keep a slow shared pace. */
+const marketPricePacer = createPacer(2_500);
+
+/**
+ * Lowest Market price of items (the "cote"), e.g. "0,30€". Items whose price cannot be
+ * fetched within `budgetMs` (rate limit) are left out; fetched prices are cached for 6 hours.
+ */
+export async function getMarketPrices(hashNames: string[], budgetMs = 20_000): Promise<Map<string, string>> {
+  const prices = new Map<string, string>();
+  await Promise.all(
+    hashNames.map(async (hashName) => {
+      const price = await cached<string | null>(`market-price:${hashName}`, 6 * HOUR, async () => {
+        if (marketPricePacer.backlog() > budgetMs) return null;
+        try {
+          const res = await fetchRetry(
+            `https://steamcommunity.com/market/priceoverview/?appid=753&currency=3&market_hash_name=${encodeURIComponent(hashName)}`,
+            { headers: COMMUNITY_HEADERS, pacer: marketPricePacer, retries: 0 }
+          );
+          if (res.status === 429) {
+            marketPricePacer.penalize(30_000);
+            return null;
+          }
+          if (!res.ok) return null;
+          const data = (await res.json()) as { success?: boolean; lowest_price?: string; median_price?: string };
+          return data.success ? (data.lowest_price ?? data.median_price ?? null) : null;
+        } catch {
+          return null;
+        }
+      });
+      if (price) prices.set(hashName, price);
+    })
+  );
+  return prices;
+}
+
+export interface PointShopItem {
+  defid: number;
+  name: string;
+  /** French label of the item kind (profile background, emoticon, avatar frame…). */
+  type: string;
+  cost: number;
+  image: string;
+  animated: boolean;
+}
+
+const POINT_SHOP_CLASS_LABEL: Record<number, string> = {
+  3: "Fond de profil",
+  4: "Émoticône",
+  5: "Pack Booster",
+  8: "Modificateur de profil",
+  11: "Sticker de chat",
+  12: "Effet de chat",
+  13: "Mini fond de profil",
+  14: "Cadre d'avatar",
+  15: "Avatar animé",
+  16: "Skin de clavier (Deck)",
+  17: "Vidéo de démarrage (Deck)",
+};
+
+/** Everything a game sells in the Steam Points Shop (backgrounds, emoticons, frames, stickers…). */
+export async function getPointShopItems(appId: number): Promise<PointShopItem[]> {
+  const items = await cached<PointShopItem[] | null>(`point-shop:${appId}`, 24 * HOUR, async () => {
+    const data = await steamFetch<{ response?: { definitions?: Array<RewardDefinition & { point_cost?: string; community_item_data?: { animated?: boolean } }> } }>(
+      "ILoyaltyRewardsService/QueryRewardItems/v1/",
+      { input_json: JSON.stringify({ appids: [appId], count: 1000, language: "english" }) }
+    );
+    if (!data) return null;
+    const result: PointShopItem[] = [];
+    for (const def of data.response?.definitions ?? []) {
+      const file = def.community_item_data?.item_image_large ?? def.community_item_data?.item_image_small;
+      const name = def.community_item_data?.item_title ?? def.community_item_data?.item_name;
+      const type = POINT_SHOP_CLASS_LABEL[def.community_item_class];
+      if (!type || !file || !name || def.active === false) continue;
+      result.push({
+        defid: def.defid,
+        name,
+        type,
+        cost: Number(def.point_cost ?? 0),
+        image: `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/items/${appId}/${file}`,
+        animated: def.community_item_data?.animated === true,
+      });
+    }
+    return result;
+  });
+  return items ?? [];
 }
 
 // ─── Additional image URL helpers ─────────────────────────────────────────────
@@ -1099,12 +1272,9 @@ async function fetchSteamInventory(
       const params = new URLSearchParams({ l: "english", count: "5000" });
       if (lastAssetId) params.set("start_assetid", lastAssetId);
       const url = `https://steamcommunity.com/inventory/${steamId}/${appId}/${contextId}?${params.toString()}`;
-      const res = await fetch(url, {
-        cache: "no-store",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-          Accept: "application/json, text/plain, */*",
-        },
+      const res = await fetchRetry(url, {
+        headers: { Accept: "application/json, text/plain, */*" },
+        retries: 1,
       });
       if (!res.ok) {
         console.warn(`[inventory] ${source} (${appId}/${contextId}): HTTP ${res.status}`);
@@ -1142,7 +1312,7 @@ async function fetchSteamInventory(
           name: desc.name,
           market_name: desc.market_name,
           type: desc.type,
-          icon_url: `https://cdn.cloudflare.steamstatic.com/economy/image/${desc.icon_url}/96fx96f`,
+          icon_url: getEconomyImageUrl(desc.icon_url, "96fx96f"),
           tradable: desc.tradable === 1,
           marketable: desc.marketable === 1,
           commodity: desc.commodity === 1,
@@ -1189,6 +1359,10 @@ export interface DlcDetail {
   name: string;
   isFree: boolean;
   headerImage?: string;
+  /** Every image asset the store lists for the DLC (header, capsules...). */
+  images: StoreImage[];
+  /** Full-size screenshots of the DLC. */
+  screenshots: string[];
   releaseTimestamp?: number;  // Unix timestamp
   priceFinalCents?: number;
   priceInitialCents?: number;
@@ -1198,73 +1372,98 @@ export interface DlcDetail {
 }
 
 /**
- * Fetch DLC metadata for a list of base-game appIds using
- * IStoreBrowseService/GetDLCForApps/v1 (no API key required).
- * Batches 50 games per request and returns a Map<gameAppId, DlcDetail[]>.
+ * Fetch DLC metadata through the batch store endpoint (IStoreBrowseService/GetItems,
+ * no API key required, 100 DLC per request).
+ * Takes the DLC ids of each base game (`AppDetails.dlc`) and returns Map<gameAppId, DlcDetail[]>.
+ * (The former GetDLCForApps endpoint answers with an HTML page and no longer works.)
  */
 export async function getDlcForApps(
-  gameAppIds: number[]
+  dlcIdsByGame: Map<number, number[]>
 ): Promise<Map<number, DlcDetail[]>> {
   const result = new Map<number, DlcDetail[]>();
-  if (gameAppIds.length === 0) return result;
+  const allDlcIds = [...new Set([...dlcIdsByGame.values()].flat())];
+  if (allDlcIds.length === 0) return result;
 
-  const BATCH = 50;
-  const DELAY_MS = 600;
+  const items = await getStoreItems(allDlcIds);
+  syncLog(`[DLC] ${items.size}/${allDlcIds.length} DLC résolus via l'API batch`);
 
-  for (let i = 0; i < gameAppIds.length; i += BATCH) {
-    const batch = gameAppIds.slice(i, i + BATCH);
-
-    try {
-      // Build query: appids[0]=X&appids[1]=Y&...
-      const params = batch
-        .map((id, idx) => `appids[${idx}]=${id}`)
-        .join("&");
-      const url = `https://store.steampowered.com/IStoreBrowseService/GetDLCForApps/v1/?${params}&cc=fr&l=french`;
-
-      const res = await fetch(url, {
-        cache: "no-store",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          Accept: "application/json",
-        },
+  for (const [gameId, dlcIds] of dlcIdsByGame) {
+    const dlcs: DlcDetail[] = [];
+    for (const id of dlcIds) {
+      const item = items.get(id);
+      if (!item) continue;
+      dlcs.push({
+        appId: id,
+        name: item.name,
+        isFree: item.isFree,
+        headerImage: item.assets.header,
+        images: item.images,
+        screenshots: item.screenshots,
+        releaseTimestamp: item.releaseTimestamp,
+        priceFinalCents: item.priceFinalCents,
+        priceInitialCents: item.priceInitialCents,
+        discountPct: item.discountPct,
+        priceFormatted: item.priceFormatted,
+        priceInitialFormatted: item.priceInitialFormatted,
       });
-      if (!res.ok) {
-        syncLog(`[DLC] HTTP ${res.status} batch[${i}..${i + batch.length - 1}]`);
-      } else {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const raw = (await res.json()) as { response?: { apps?: any[] } };
-        const apps = raw?.response?.apps ?? [];
-        for (const app of apps) {
-          const gameId: number = app.appid;
-          const dlcs: DlcDetail[] = (app.dlcs ?? []).map(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (d: any): DlcDetail => {
-              const price = d.prices?.[0];
-              return {
-                appId: d.appid as number,
-                name: d.name ?? `DLC ${d.appid}`,
-                isFree: d.is_free ?? false,
-                headerImage: d.header_image ?? undefined,
-                releaseTimestamp: d.release?.steam_release_date ?? undefined,
-                priceFinalCents: price?.final ?? undefined,
-                priceInitialCents: price?.initial ?? undefined,
-                discountPct: price?.discount_pct ?? undefined,
-                priceFormatted: price?.formatted_final ?? undefined,
-                priceInitialFormatted: price?.formatted_initial ?? undefined,
-              };
-            }
-          );
-          if (dlcs.length > 0) result.set(gameId, dlcs);
-        }
-      }
-    } catch (err) {
-      syncLog(`[DLC] Exception batch[${i}..${i + batch.length - 1}]: ${String(err)}`);
     }
-
-    if (i + BATCH < gameAppIds.length) {
-      await new Promise((r) => setTimeout(r, DELAY_MS));
-    }
+    if (dlcs.length > 0) result.set(gameId, dlcs);
   }
+  return result;
+}
 
+// ─── Steam group details ──────────────────────────────────────────────────────
+
+export interface GroupDetail {
+  groupId: string;
+  name: string;
+  url: string;
+  avatar?: string;
+  memberCount?: number;
+  headline?: string;
+}
+
+function xmlTag(xml: string, tag: string): string | undefined {
+  const match = xml.match(new RegExp(`<${tag}>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</${tag}>`));
+  return match?.[1]?.trim() || undefined;
+}
+
+/**
+ * Name, avatar and member count of Steam groups, read from the public group XML.
+ * Groups that cannot be resolved are returned with a generic name.
+ */
+export async function getGroupDetails(groupIds: string[]): Promise<Map<string, GroupDetail>> {
+  const result = new Map<string, GroupDetail>();
+  const unique = [...new Set(groupIds)];
+
+  await mapLimit(unique, 4, async (gid) => {
+    const detail = await cached<GroupDetail | null>(`group:${gid}`, DAY, async () => {
+      try {
+        const res = await fetchRetry(
+          `https://steamcommunity.com/gid/${gid}/memberslistxml/?xml=1`,
+          { retries: 1 }
+        );
+        if (!res.ok) return null;
+        const xml = await res.text();
+        const name = xmlTag(xml, "groupName");
+        if (!name) return null;
+        const count = Number(xmlTag(xml, "memberCount"));
+        return {
+          groupId: gid,
+          name,
+          url: `https://steamcommunity.com/gid/${gid}`,
+          avatar: xmlTag(xml, "avatarFull"),
+          memberCount: Number.isFinite(count) ? count : undefined,
+          headline: xmlTag(xml, "headline"),
+        };
+      } catch {
+        return null;
+      }
+    });
+    result.set(
+      gid,
+      detail ?? { groupId: gid, name: `Groupe ${gid}`, url: `https://steamcommunity.com/gid/${gid}` }
+    );
+  });
   return result;
 }

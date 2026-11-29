@@ -1,6 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { exchangeNotionCode } from "@/lib/notion/oauth";
-import { getSession } from "@/lib/session";
+import { exchangeNotionCode } from "@/lib/auth/notion-oauth";
+import { getSession } from "@/lib/auth/session";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;

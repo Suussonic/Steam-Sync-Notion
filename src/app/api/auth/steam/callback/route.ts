@@ -1,25 +1,29 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { verifySteamCallback, getSteamProfile } from "@/lib/steam/openid";
-import { getSession } from "@/lib/session";
+import { getSteamProfile, steamReturnTo, verifySteamCallback } from "@/lib/auth/steam-openid";
+import { getSession } from "@/lib/auth/session";
+import { APP_URL } from "@/lib/config/app";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;
+  const session = await getSession();
 
-  // Verify the OpenID assertion with Steam
-  const steamId = await verifySteamCallback(searchParams);
+  // The state must be the one issued when this browser started the login (single use)
+  const state = session.steamOpenIdState;
+  session.steamOpenIdState = undefined;
+  const steamId =
+    state && searchParams.get("state") === state
+      ? await verifySteamCallback(searchParams, steamReturnTo(APP_URL, state))
+      : null;
 
   if (!steamId) {
+    await session.save();
     return NextResponse.redirect(new URL("/?error=auth_failed", request.url));
   }
 
-  // Fetch Steam profile to store in session
   const profile = await getSteamProfile(steamId);
-
-  // Persist in encrypted session cookie
-  const session = await getSession();
   session.isLoggedIn = true;
   session.steamId = steamId;
-  if (profile) session.profile = profile;
+  session.profile = profile ?? undefined;
   await session.save();
 
   return NextResponse.redirect(new URL("/dashboard", request.url));

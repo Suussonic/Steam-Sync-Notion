@@ -1,6 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { getSession } from "@/lib/session";
-import { DEFAULT_NOTION_SYNC_CONFIG, type NotionSyncConfig } from "@/lib/notionConfig";
+import { getSession } from "@/lib/auth/session";
+import { resolveSyncConfig, sanitizeSyncConfig } from "@/lib/config/sync-config";
 
 // ─── GET /api/config — returns the current user's sync config ─────────────────
 
@@ -11,7 +11,7 @@ export async function GET() {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
-  return NextResponse.json(session.notionSyncConfig ?? DEFAULT_NOTION_SYNC_CONFIG);
+  return NextResponse.json(resolveSyncConfig(session.notionSyncConfig));
 }
 
 // ─── POST /api/config — saves the user's sync config ─────────────────────────
@@ -30,12 +30,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Corps JSON invalide" }, { status: 400 });
   }
 
-  // Basic shape validation — ensure we received an object with the expected keys
   if (typeof config !== "object" || config === null) {
     return NextResponse.json({ error: "Configuration invalide" }, { status: 400 });
   }
 
-  session.notionSyncConfig = config as NotionSyncConfig;
+  session.notionSyncConfig = sanitizeSyncConfig(config);
   await session.save();
 
   return NextResponse.json({ ok: true });

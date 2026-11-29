@@ -1,7 +1,7 @@
 import { type SessionOptions, getIronSession } from "iron-session";
 import { cookies } from "next/headers";
-import type { SteamProfile } from "@/lib/steam/openid";
-import type { NotionSyncConfig } from "@/lib/notionConfig";
+import type { SteamProfile } from "@/lib/auth/steam-openid";
+import type { NotionSyncConfig } from "@/lib/config/sync-config";
 
 export interface SessionData {
   // Steam
@@ -15,6 +15,8 @@ export interface SessionData {
   notionWorkspaceIcon?: string | null;
   // Anti-CSRF pour le flow Notion
   notionOAuthState?: string;
+  // Anti-CSRF for the Steam OpenID flow
+  steamOpenIdState?: string;
   // Steam → Notion sync state
   notionSyncPageId?: string;
   notionSyncPageUrl?: string;
@@ -29,6 +31,7 @@ export interface SessionData {
   notionGroupsDbId?: string;
   notionStatsDbId?: string;
   notionCommunityItemsDbId?: string;
+  notionCommandsDbId?: string;
   lastSyncAt?: string;
   lastSyncStats?: { games: number; achievements: number };
   /** Per-user Notion sync configuration. Falls back to DEFAULT_NOTION_SYNC_CONFIG when absent. */

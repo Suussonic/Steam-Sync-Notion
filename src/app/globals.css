@@ -1,1 +1,89 @@
 @import "tailwindcss";
+
+/*
+ * Design tokens. Every colour used by the interface comes from here, so the look can be
+ * adjusted in one place. Components use the generated utilities (bg-surface, text-muted...).
+ */
+@theme {
+  --color-canvas: #0a0e14;
+  --color-surface: #111822;
+  --color-raised: #182231;
+  --color-line: rgb(255 255 255 / 0.08);
+  --color-line-strong: rgb(255 255 255 / 0.16);
+
+  --color-ink: #e8eef6;
+  --color-muted: #9aa8bb;
+  --color-faint: #6b7a8f;
+
+  --color-accent: #3b9eff;
+  --color-accent-strong: #69b4ff;
+  --color-on-accent: #04111f;
+
+  --color-success: #3fb950;
+  --color-danger: #f85149;
+  --color-warning: #d6a02b;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: rgb(59 158 255 / 0.35);
+}
+
+/* Visible keyboard focus everywhere */
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* Soft glow behind the landing hero */
+.bg-hero-glow {
+  background-image:
+    radial-gradient(56rem 26rem at 50% -8%, rgb(59 158 255 / 0.14), transparent 62%),
+    radial-gradient(36rem 20rem at 100% 0%, rgb(105 180 255 / 0.06), transparent 60%);
+}
+
+/* Indeterminate progress bar of the synchronisation panel */
+@keyframes slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+
+.progress-indeterminate::after {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 30%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  animation: slide 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .progress-indeterminate::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.6;
+  }
+}

@@ -25,3 +25,6 @@ Thumbs.db
 
 # Sync log files
 /logs
+
+# Local server-side store (workspace links for Notion webhooks)
+/.data
