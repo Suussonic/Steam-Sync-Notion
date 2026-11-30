@@ -171,3 +171,7 @@ src/
 - La configuration envoyée au serveur est validée (types et bornes) avant d'être enregistrée.
 - Pages `/privacy` et `/terms` à compléter avec `NEXT_PUBLIC_OPERATOR_NAME` et `NEXT_PUBLIC_CONTACT_EMAIL`.
 - Avant une publication sur la galerie d'intégrations Notion ou un partenariat Valve, vérifier auprès de chaque éditeur les règles d'utilisation de leurs marques dans le nom du produit.
+
+## Licence
+
+Code distribué sous licence [MIT](LICENSE). La licence couvre le code du projet ; les marques Steam et Notion, leurs logos et les données Steam restent la propriété de leurs détenteurs.

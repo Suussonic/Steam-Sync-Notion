@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Synchronise une bibliothèque Steam vers Notion et insère des données Steam dans les pages Notion avec des commandes /steam.",
   "private": true,
+  "license": "MIT",
   "homepage": "https://github.com/Suussonic/Steam-Sync-Notion#readme",
   "repository": {
     "type": "git",
