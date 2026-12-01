@@ -1,6 +1,6 @@
 {
   "name": "steam-sync-notion",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Synchronise une bibliothèque Steam vers Notion et insère des données Steam dans les pages Notion avec des commandes /steam.",
   "private": true,
   "license": "MIT",

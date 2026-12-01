@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1] - 2026-12-01
+
+### Ajouté
+
+**Icone de la page Notion**
+
+- La page principale « Steam Sync Notion » possède le logo du projet comme icône à sa création. Les pages existantes sans icône sont corrigées à la prochaine synchronisation ; une icône personnalisée est conservée.
+- Le logo est converti en PNG (`public/notion-icon.png`, dérivé de `public/logo.svg`) et envoyé directement à Notion via l'API File Upload : aucune URL publique du site n'est nécessaire, même en local. Une fois l'icône présente, aucun nouvel envoi n'est effectué.
+
 ## [1.2.0] - 2026-12-01
 
 Version consacrée à la qualité, aux commandes et aux rappels de sortie, à l'interface multilingue et à l'auto-hébergement.

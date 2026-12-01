@@ -3,6 +3,8 @@
  */
 
 import type { Client } from "@notionhq/client";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { CreatePageParameters, PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
 import { notionRetry } from "@/lib/notion/client";
 import { RENAMED_PROPERTIES } from "@/lib/notion/sync/schemas";
@@ -120,18 +122,46 @@ function pageTitle(page: PageObjectResponse): string {
   return titleProp?.type === "title" ? titleProp.title.map((t) => t.plain_text).join("") : "";
 }
 
+async function uploadProjectIcon(notion: Client) {
+  const contents = await readFile(join(process.cwd(), "public", "notion-icon.png"));
+  const upload = await notionRetry(
+    () => notion.fileUploads.create({ mode: "single_part", filename: "notion-icon.png", content_type: "image/png" }),
+    { write: true }
+  );
+  const sent = await notionRetry(
+    () => notion.fileUploads.send({
+      file_upload_id: upload.id,
+      file: { filename: "notion-icon.png", data: new Blob([new Uint8Array(contents)], { type: "image/png" }) },
+    }),
+    { write: true }
+  );
+  if (sent.status !== "uploaded") {
+    throw new Error(`Envoi de l'icône du projet à Notion incomplet : ${sent.status}`);
+  }
+  return { type: "file_upload" as const, file_upload: { id: upload.id } };
+}
+
+async function ensureMainPageIcon(notion: Client, page: PageObjectResponse): Promise<{ id: string; url: string }> {
+  if (!page.icon) {
+    const icon = await uploadProjectIcon(notion);
+    await notionRetry(() => notion.pages.update({ page_id: page.id, icon }), { write: true });
+  }
+  return { id: page.id, url: page.url };
+}
+
 /** The "Steam Sync Notion" page: stored id, existing page of that name, or a new one. */
 export async function findOrCreateMainPage(
   notion: Client,
   existingId?: string
 ): Promise<{ id: string; url: string }> {
   if (existingId) {
+    let page: PageObjectResponse | undefined;
     try {
-      const page = (await notionRetry(() => notion.pages.retrieve({ page_id: existingId }))) as PageObjectResponse;
-      if (!page.in_trash) return { id: page.id, url: page.url };
+      page = (await notionRetry(() => notion.pages.retrieve({ page_id: existingId }))) as PageObjectResponse;
     } catch {
       // Page not found or inaccessible — fall through
     }
+    if (page && !page.in_trash) return ensureMainPageIcon(notion, page);
   }
 
   const search = await notionRetry(() =>
@@ -140,13 +170,14 @@ export async function findOrCreateMainPage(
   for (const result of search.results) {
     const page = result as PageObjectResponse;
     if (result.object === "page" && !page.in_trash && pageTitle(page).includes(MAIN_PAGE_TITLE)) {
-      return { id: page.id, url: page.url };
+      return ensureMainPageIcon(notion, page);
     }
   }
 
   const pageParams = {
     parent: { type: "workspace", workspace: true } as any,
     properties: { title: { title: [{ type: "text", text: { content: MAIN_PAGE_TITLE } }] } },
+    icon: await uploadProjectIcon(notion),
   } satisfies Omit<CreatePageParameters, "parent"> & { parent: unknown };
 
   try {

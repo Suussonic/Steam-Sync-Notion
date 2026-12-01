@@ -62,7 +62,7 @@ Les tests ([tests/](tests)) utilisent [Vitest](https://vitest.dev) et un faux No
 
 ## Versions
 
-Version actuelle : **1.2.0** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
+Version actuelle : **1.2.1** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
 
 **Publier une version.**
 
