@@ -5,18 +5,37 @@
  */
 
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 let _stream: fs.WriteStream | null = null;
 let _logPath: string | null = null;
 
-/** Creates a new log file and returns its absolute path. */
-export function initSyncLog(): string {
+/** Opens a log file in the first writable location: ./logs, then the temp dir. Null when none is writable. */
+function openLogFile(fileName: string): { stream: fs.WriteStream; file: string } | null {
+  for (const dir of [path.join(process.cwd(), "logs"), path.join(os.tmpdir(), "steam-sync-notion-logs")]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, fileName);
+      const stream = fs.createWriteStream(file, { flags: "a", encoding: "utf8" });
+      // A write error (read-only or full disk) must never crash the sync: fall back to stdout only
+      stream.on("error", () => {
+        if (_stream === stream) _stream = null;
+      });
+      return { stream, file };
+    } catch {
+      // Read-only location (serverless hosting): try the next one
+    }
+  }
+  return null;
+}
+
+/** Creates a new log file and returns its absolute path, or null when logs only go to stdout. */
+export function initSyncLog(): string | null {
   const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const dir = path.join(process.cwd(), "logs");
-  fs.mkdirSync(dir, { recursive: true });
-  _logPath = path.join(dir, `sync-${ts}.log`);
-  _stream = fs.createWriteStream(_logPath, { flags: "a", encoding: "utf8" });
+  const opened = openLogFile(`sync-${ts}.log`);
+  _stream = opened?.stream ?? null;
+  _logPath = opened?.file ?? null;
   _writeLine(`${"=".repeat(70)}`);
   _writeLine(`SYNC DÉMARRÉ  ${new Date().toISOString()}`);
   _writeLine(`${"=".repeat(70)}`);

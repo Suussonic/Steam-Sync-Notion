@@ -14,7 +14,7 @@ import {
 import type { SteamapisAppDetails } from "@/lib/steam/steamapis";
 import type { ImageKind } from "@/lib/steam/images";
 import type { CoverImageType } from "@/lib/config/sync-config";
-import { categoryNames, parseSteamDate } from "@/lib/notion/sync/format";
+import { categoryNames, releaseDateProperties } from "@/lib/notion/sync/format";
 import { isoDate, richText, titleText } from "@/lib/notion/sync/upsert";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -83,16 +83,15 @@ function addStoreDetails(props: Properties, store: AppDetails): void {
   if (store.genres?.length) props.Genres = multiSelect(store.genres.map((g) => g.description));
   if (store.developers?.length) props["Développeur"] = richText(store.developers.join(", "));
   if (store.publishers?.length) props["Éditeur"] = richText(store.publishers.join(", "));
-  if (store.release_date && !store.release_date.coming_soon) {
-    const parsed = parseSteamDate(store.release_date.date);
-    if (parsed) props["Date de sortie"] = { date: { start: parsed } };
-  }
+  Object.assign(props, releaseDateProperties(store.release_date));
   if (store.metacritic?.score) props.Metacritic = { number: store.metacritic.score };
   if (store.recommendations?.total) props.Recommandations = { number: store.recommendations.total };
   if (store.short_description) props.Description = richText(store.short_description);
 
   props.Gratuit = { checkbox: store.is_free };
-  if (!store.is_free && store.price_overview) props["Prix (€)"] = { number: store.price_overview.final / 100 };
+  // A free game is priced 0, so a game that became free does not keep its old price
+  if (store.is_free) props["Prix (€)"] = { number: 0 };
+  else if (store.price_overview) props["Prix (€)"] = { number: store.price_overview.final / 100 };
 
   if (store.categories?.length) {
     const names = categoryNames(store.categories);

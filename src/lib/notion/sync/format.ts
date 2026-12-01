@@ -2,10 +2,24 @@
  * Small formatting helpers shared by the sync modules.
  */
 
-const FRENCH_MONTHS: Record<string, number> = {
-  janvier: 0, février: 1, mars: 2, avril: 3, mai: 4, juin: 5,
-  juillet: 6, août: 7, septembre: 8, octobre: 9, novembre: 10, décembre: 11,
-};
+/** Month names and abbreviations (French and English) without accents or dots, as written by Steam; index = month. */
+const MONTH_NAMES = [
+  "janvier janv jan january",
+  "fevrier fevr fev feb february",
+  "mars mar march",
+  "avril avr apr april",
+  "mai may",
+  "juin jun june",
+  "juillet juil jul july",
+  "aout aou aug august",
+  "septembre sept sep september",
+  "octobre oct october",
+  "novembre nov november",
+  "decembre dec december",
+];
+const MONTHS = new Map<string, number>(
+  MONTH_NAMES.flatMap((names, month) => names.split(" ").map((name) => [name, month] as const))
+);
 
 /** Display names of the Store categories; untranslated "#category_..." keys returned by Steam are dropped. */
 export function categoryNames(categories: Array<{ description: string }> | undefined, limit = 20): string[] {
@@ -15,23 +29,55 @@ export function categoryNames(categories: Array<{ description: string }> | undef
     .slice(0, limit);
 }
 
-/** Parses a Steam date string ("May 8, 2026", "8 mai 2026", "2026"...) to ISO YYYY-MM-DD, or null. */
+/** YYYY-MM-DD of a calendar date, or null when it does not exist (31 February, year out of range...). */
+function calendarDate(year: number, month: number, day: number): string | null {
+  if (year < 1950 || year > 2200) return null;
+  const date = new Date(Date.UTC(year, month, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day) return null;
+  return date.toISOString().split("T")[0];
+}
+
+/**
+ * Parses a Steam date string to ISO YYYY-MM-DD, or null when it is not a real date.
+ * Accepted shapes (English and French): "13 Mar, 2023", "Mar 13, 2023", "8 mai 2026", "Mar 2023", "2023".
+ * The result never depends on the server time zone. A missing day is the 1st of the month and a
+ * bare year is 31 December, so a game announced for "2027" is never shown as already released.
+ * Placeholders such as "To be announced" or "Q1 2027" give null.
+ */
 export function parseSteamDate(dateStr: string): string | null {
-  if (!dateStr) return null;
+  const text = dateStr?.trim();
+  if (!text) return null;
 
-  // Standard parsing handles English dates, ISO dates and bare years
-  const direct = new Date(dateStr);
-  if (!isNaN(direct.getTime())) return direct.toISOString().split("T")[0];
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(text);
+  if (iso) return calendarDate(+iso[1], +iso[2] - 1, +iso[3]);
 
-  // French formats: "8 mai 2026", "8 mai, 2026", "mai 2026"
-  const parts = dateStr.toLowerCase().replace(/,/g, "").trim().split(/\s+/);
-  for (const [name, month] of Object.entries(FRENCH_MONTHS)) {
-    if (!parts.includes(name)) continue;
-    const year = parts.find((p) => /^\d{4}$/.test(p));
-    if (!year) continue;
-    const day = parts.find((p) => /^\d{1,2}$/.test(p) && parseInt(p) <= 31);
-    const date = new Date(parseInt(year), month, day ? parseInt(day) : 1);
-    if (!isNaN(date.getTime())) return date.toISOString().split("T")[0];
+  let year: number | undefined;
+  let month: number | undefined;
+  let day: number | undefined;
+  for (const raw of text.split(/[\s,]+/)) {
+    const token = raw.normalize("NFD").replace(/[\u0300-\u036f.]/g, "").toLowerCase();
+    if (!token) continue;
+    if (/^\d{4}$/.test(token) && year === undefined) year = +token;
+    else if (/^\d{1,2}(er)?$/.test(token) && day === undefined) day = parseInt(token, 10);
+    else if (MONTHS.has(token) && month === undefined) month = MONTHS.get(token);
+    else return null;
   }
-  return null;
+
+  if (year === undefined) return null;
+  if (month === undefined) return day === undefined ? calendarDate(year, 11, 31) : null;
+  return calendarDate(year, month, day ?? 1);
+}
+
+/**
+ * Release columns of a game row. A released game fills "Date de sortie" and clears "Sortie prévue";
+ * a game that is not out yet only fills "Sortie prévue", so the two are never mixed up.
+ */
+export function releaseDateProperties(
+  release: { coming_soon: boolean; date: string } | undefined
+): Record<string, { date: { start: string } | null }> {
+  const parsed = release ? parseSteamDate(release.date) : null;
+  if (!release || !parsed) return {};
+  return release.coming_soon
+    ? { "Sortie prévue": { date: { start: parsed } } }
+    : { "Date de sortie": { date: { start: parsed } }, "Sortie prévue": { date: null } };
 }

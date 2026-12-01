@@ -136,6 +136,20 @@ export async function fetchRetry(
 }
 
 /**
+ * Parses a response body as JSON. Returns null for an empty body, an invalid body and the HTML
+ * pages Steam serves for rate limits or unknown endpoints, even with a 200 status.
+ */
+export async function readJson<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith("<")) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * GET a JSON document. Returns null on any failure, including HTML error
  * pages served with a 200 status (Steam does this for unknown endpoints).
  */
@@ -145,10 +159,7 @@ export async function fetchJson<T>(
 ): Promise<T | null> {
   try {
     const res = await fetchRetry(url, options);
-    if (!res.ok) return null;
-    const text = await res.text();
-    if (!text || text.trimStart().startsWith("<")) return null;
-    return JSON.parse(text) as T;
+    return res.ok ? await readJson<T>(res) : null;
   } catch {
     return null;
   }

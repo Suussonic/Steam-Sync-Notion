@@ -15,6 +15,8 @@
  *   • stats              — per-game in-game statistics (kills, deaths, …)
  */
 
+import { readJson } from "@/lib/infra/http";
+
 const STEAMAPIS_BASE = "https://api.steamapis.com";
 
 /** Returns true when the STEAMAPIS_KEY env var is set. */
@@ -36,12 +38,12 @@ async function steamapisFetch<T>(path: string): Promise<T | null> {
       cache: "no-store",
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as {
+    const data = await readJson<{
       success: boolean;
       result?: T;
       results?: T;
-    };
-    if (!data.success) return null;
+    }>(res);
+    if (!data?.success) return null;
     return (data.result ?? data.results ?? null) as T;
   } catch {
     return null;

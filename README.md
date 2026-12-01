@@ -36,7 +36,7 @@ Scripts : `npm run dev`, `npm run build`, `npm start`, `npm run lint`, `npm run 
 
 ## Versions
 
-Version actuelle : **1.0.0** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
+Version actuelle : **1.0.1** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
 
 ## Variables d'environnement
 
@@ -151,7 +151,7 @@ src/
 
 - Les données d'un utilisateur ne sont lues que pour le compte connecté par OpenID, à sa demande (synchronisation ou commande). Aucune route n'accepte un SteamID arbitraire.
 - La clé d'API reste côté serveur, n'est jamais envoyée au navigateur ni écrite dans les journaux.
-- Un compteur par processus s'arrête à 90 000 appels par jour (limite Valve : 100 000). Les erreurs 429 déclenchent un recul exponentiel.
+- Un compteur s'arrête à 90 000 appels par jour (limite Valve : 100 000). Avec `KV_REST_API_URL` et `KV_REST_API_TOKEN`, les appels de toutes les instances serveur sont additionnés ; sans stockage partagé, le compteur est propre à chaque processus. Les erreurs 429 déclenchent un recul exponentiel.
 - Les requêtes s'identifient avec un `User-Agent` honnête (`SteamSyncNotion/<version>`).
 - Le bouton officiel « Sign in through Steam » est utilisé ; les pages indiquent l'origine des données, la non-affiliation et renvoient vers la politique de confidentialité.
 - Certaines sources ne font pas partie de l'API Web documentée : Store (`appdetails`, `storesearch`, `IStoreBrowseService/GetItems`), pages de la Communauté (cartes, inventaire, groupes) et Marché (`priceoverview`). Elles sont utilisées avec cache et cadence limitée, et sont à confirmer avec Valve avant une publication officielle.

@@ -1,6 +1,25 @@
-# Journal des modifications
+# Changelog
 
-Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Le projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
+## [1.0.1] - 2026-12-01
+
+Version de correctifs, sans nouvelle section de synchronisation.
+
+### Corrigé
+
+- Dates de sortie décalées d'un jour (ou d'un mois) selon le fuseau horaire du serveur : « 13 Mar, 2023 » devenait le 12 mars et « Mar 2023 » le 28 février. L'analyse ne dépend plus du fuseau, accepte les mois français abrégés (« sept. », « févr. »), refuse les dates inexistantes et les textes comme « To be announced » ou « Q1 2027 » au lieu d'inventer une date. Une année seule vaut le 31 décembre.
+- Jeux pas encore sortis : la date annoncée est maintenant écrite dans une colonne « Sortie prévue » (bibliothèque et liste de souhaits), distincte de « Date de sortie ». Elle est vidée quand le jeu sort.
+- Prix : un jeu gratuit est écrit à 0 au lieu de garder un ancien prix ; dans la liste de souhaits, « Prix initial » et « Remise » sont vidés quand la promotion se termine.
+- Réponses Steam illisibles (page HTML servie avec un code 200) : lues par un lecteur commun qui renvoie « pas de données » au lieu de lever une erreur, pour tous les appels de `steam/api.ts` et `steamapis.ts`. Une réponse illisible de la fiche d'un jeu n'est plus mémorisée comme « jeu sans données ».
+- Journaux : un système de fichiers en lecture seule (hébergement serverless) ne fait plus échouer la synchronisation ; les journaux passent par le dossier temporaire, puis par la sortie standard seule.
+
+### Modifié
+
+- Quota de 90 000 appels Steam par jour : avec `KV_REST_API_URL` et `KV_REST_API_TOKEN`, les appels de toutes les instances serveur sont additionnés. Sans stockage partagé, le compteur reste propre à chaque processus.
+- Nouvelle colonne « Sortie prévue » : elle est ajoutée automatiquement aux bases existantes à la première synchronisation.
+
+### Retiré
+
+- `postcss.config.mjs` (doublon inactif de `postcss.config.js`) et `tailwind.config.ts` (vide, inutilisé avec Tailwind v4).
 
 ## [1.0.0] - 2026-11-29
 

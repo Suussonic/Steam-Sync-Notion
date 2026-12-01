@@ -16,6 +16,8 @@ interface KeyValueStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   del(key: string): Promise<void>;
+  /** Atomic counter shared by every server instance; only offered by the REST backends. */
+  incrBy?(key: string, amount: number, ttlSeconds: number): Promise<number>;
 }
 
 // ─── Upstash Redis (REST) ───────────────────────────────────────────────
@@ -35,6 +37,12 @@ function restStore(url: string, token: string): KeyValueStore {
     get: (key) => command<string | null>("GET", key),
     set: async (key, value) => void (await command("SET", key, value)),
     del: async (key) => void (await command("DEL", key)),
+    incrBy: async (key, amount, ttlSeconds) => {
+      const total = await command<number>("INCRBY", key, String(amount));
+      // First write of the key: let it expire so old days do not pile up
+      if (total === amount) await command("EXPIRE", key, String(ttlSeconds));
+      return total;
+    },
   };
 }
 

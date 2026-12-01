@@ -5,7 +5,7 @@
 
 import { syncLog } from "@/lib/infra/logger";
 import { cached, peekCache, storeCache, HOUR, DAY, MINUTE } from "@/lib/infra/cache";
-import { createPacer, fetchJson, fetchRetry, mapLimit } from "@/lib/infra/http";
+import { createPacer, fetchJson, fetchRetry, mapLimit, readJson } from "@/lib/infra/http";
 import { getStoreItem, getStoreItems, storeItemToAppDetails, type StoreImage } from "@/lib/steam/store";
 import { consumeSteamApiCall } from "@/lib/steam/quota";
 
@@ -368,7 +368,9 @@ async function fetchAppDetailsOnce(
       return { details: null, rateLimited: true };
     }
     if (!res.ok) return { details: null };
-    const data = (await res.json()) as Record<string, { success: boolean; data?: AppDetails }>;
+    const data = await readJson<Record<string, { success: boolean; data?: AppDetails }>>(res);
+    // An unreadable body (HTML page) is a temporary failure, not "this app has no data"
+    if (!data) return { details: null, transient: true };
     const entry = data[appId.toString()];
     return { details: entry?.success && entry.data ? entry.data : null };
   } catch {
@@ -470,7 +472,7 @@ export async function getBadgeAssetInfoBatch(
 
       const res = await fetch(url.toString(), { cache: "no-store" });
       if (res.ok) {
-        const data = (await res.json()) as {
+        const data = await readJson<{
           result?: Record<
             string,
             | {
@@ -483,8 +485,8 @@ export async function getBadgeAssetInfoBatch(
               }
             | boolean
           >;
-        };
-        if (data.result) {
+        }>(res);
+        if (data?.result) {
           for (const [classid, info] of Object.entries(data.result)) {
             if (classid === "success" || typeof info === "boolean") continue;
             result.set(classid, {
@@ -573,7 +575,7 @@ export async function getWishlist(steamId: string): Promise<WishlistItem[]> {
       const url = `https://store.steampowered.com/wishlist/profiles/${steamId}/wishlistdata/?p=${page}`;
       const res = await fetchRetry(url, { retries: 1 });
       if (!res.ok) break;
-      const raw = (await res.json()) as Record<string, unknown>;
+      const raw = await readJson<Record<string, unknown>>(res);
       if (!raw || typeof raw !== "object") break;
       const entries = Object.entries(raw).filter(([k]) => /^\d+$/.test(k));
       if (entries.length === 0) break;
@@ -825,7 +827,7 @@ async function fetchTradingCards(appId: number, steamId?: string): Promise<Tradi
     const res = await fetch(priceUrl.toString(), { cache: "no-store" });
     if (!res.ok) return [];
 
-    const data = (await res.json()) as {
+    const data = await readJson<{
       result?: {
         success?: boolean;
         assets?: Array<{
@@ -834,9 +836,9 @@ async function fetchTradingCards(appId: number, steamId?: string): Promise<Tradi
           tags?: Record<string, string>;
         }>;
       };
-    };
+    }>(res);
 
-    if (!data.result?.success || !data.result.assets) return [];
+    if (!data?.result?.success || !data.result.assets) return [];
 
     // Keep only trading cards (item_class=2) for this game (appid tag)
     const tag_app = `tag_app_${appId}`;
@@ -1153,8 +1155,8 @@ export async function getMarketPrices(hashNames: string[], budgetMs = 20_000): P
             return null;
           }
           if (!res.ok) return null;
-          const data = (await res.json()) as { success?: boolean; lowest_price?: string; median_price?: string };
-          return data.success ? (data.lowest_price ?? data.median_price ?? null) : null;
+          const data = await readJson<{ success?: boolean; lowest_price?: string; median_price?: string }>(res);
+          return data?.success ? (data.lowest_price ?? data.median_price ?? null) : null;
         } catch {
           return null;
         }
@@ -1280,7 +1282,7 @@ async function fetchSteamInventory(
         console.warn(`[inventory] ${source} (${appId}/${contextId}): HTTP ${res.status}`);
         break;
       }
-      const data = (await res.json()) as {
+      const data = await readJson<{
         success?: number | boolean;
         assets?: Array<{ assetid: string; classid: string; instanceid: string }>;
         descriptions?: Array<{
@@ -1297,8 +1299,8 @@ async function fetchSteamInventory(
         }>;
         more_items?: number;
         last_assetid?: string;
-      };
-      if (data.success === false || data.success === 0) break;
+      }>(res);
+      if (!data || data.success === false || data.success === 0) break;
       if (!data.assets?.length || !data.descriptions?.length) break;
       const descMap = new Map(
         data.descriptions.map((d) => [`${d.classid}_${d.instanceid}`, d])

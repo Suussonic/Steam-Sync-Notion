@@ -11,7 +11,7 @@ import {
   type AppDetails,
   type WishlistItem,
 } from "@/lib/steam/api";
-import { categoryNames, parseSteamDate } from "@/lib/notion/sync/format";
+import { categoryNames, releaseDateProperties } from "@/lib/notion/sync/format";
 import { isoDate, numberProperty, richText, titleText, upsertPages } from "@/lib/notion/sync/upsert";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -40,21 +40,24 @@ function storeProperties(store: AppDetails | undefined, appId: number): Record<s
   if (store.publishers?.length) props["Éditeur"] = richText(store.publishers.join(", "));
   if (store.short_description) props["Description"] = richText(store.short_description);
 
-  if (store.release_date && !store.release_date.coming_soon) {
-    const parsed = parseSteamDate(store.release_date.date);
-    if (parsed) props["Date de sortie"] = { date: { start: parsed } };
-  }
+  Object.assign(props, releaseDateProperties(store.release_date));
   if (store.platforms) {
     const platforms = [store.platforms.windows && "Windows", store.platforms.mac && "Mac", store.platforms.linux && "Linux"].filter(Boolean);
     if (platforms.length > 0) props["Plateformes"] = { multi_select: platforms.map((name) => ({ name })) };
   }
 
   const price = store.price_overview;
-  if (!store.is_free && price) {
+  if (store.is_free) {
+    props["Prix (€)"] = { number: 0 };
+  } else if (price) {
     props["Prix (€)"] = { number: price.final / 100 };
     if (price.discount_percent > 0) {
       props["Prix initial (€)"] = { number: price.initial / 100 };
       props["Remise (%)"] = { number: price.discount_percent };
+    } else {
+      // The sale ended: clear what the previous sync wrote
+      props["Prix initial (€)"] = { number: null };
+      props["Remise (%)"] = { number: null };
     }
   }
   if (store.metacritic?.score) props["Metacritic"] = { number: store.metacritic.score };
