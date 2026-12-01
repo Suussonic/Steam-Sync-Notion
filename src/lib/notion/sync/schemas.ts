@@ -11,6 +11,18 @@ const DATE = { date: {} };
 const CHECKBOX = { checkbox: {} };
 const TAGS = { multi_select: { options: [] } };
 
+/** A number shown as a price: the format sets the currency symbol (see STORE_COUNTRIES). */
+const money = (format: string) => ({ number: { format } });
+
+/**
+ * Columns that changed name. The scaffolding renames them in place, so the values already
+ * written are kept: the price column carries no currency symbol, its number format does.
+ */
+export const RENAMED_PROPERTIES: Readonly<Record<string, string>> = {
+  "Prix (€)": "Prix",
+  "Prix initial (€)": "Prix initial",
+};
+
 type Color = "default" | "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
 const select = (options: Array<[string, Color]>) => ({
   select: { options: options.map(([name, color]) => ({ name, color })) },
@@ -22,6 +34,22 @@ const GAMEPAD_SUPPORT = select([
   ["Aucun", "gray"],
 ]);
 
+const PRICING = select([
+  ["Gratuit", "green"],
+  ["Payant", "gray"],
+  ["En promotion", "red"],
+]);
+
+const DECK_COMPATIBILITY = select([
+  ["Vérifié", "green"],
+  ["Jouable", "yellow"],
+  ["Non pris en charge", "red"],
+  ["Inconnu", "gray"],
+]);
+
+/** Steam review summary ("Très positives"...): the labels come from Steam, so no preset options. */
+const REVIEW_LABEL = { select: { options: [] } };
+
 const PLATFORMS = {
   multi_select: {
     options: [
@@ -32,7 +60,7 @@ const PLATFORMS = {
   },
 };
 
-export function buildLibraryDbSchema() {
+export function buildLibraryDbSchema(priceFormat: string) {
   return {
     Jeu: { title: {} },
     "App ID": NUMBER,
@@ -73,7 +101,15 @@ export function buildLibraryDbSchema() {
     "Âge requis": NUMBER,
     Description: TEXT,
     Gratuit: CHECKBOX,
-    "Prix (€)": NUMBER,
+    Prix: money(priceFormat),
+    "Prix initial": money(priceFormat),
+    "Remise (%)": NUMBER,
+    Tarification: PRICING,
+    Tags: TAGS,
+    "Avis (total)": NUMBER,
+    "Avis positifs (%)": NUMBER,
+    Évaluation: REVIEW_LABEL,
+    "Compatibilité Deck": DECK_COMPATIBILITY,
     "Nombre de DLC": NUMBER,
     "Tous les DLC possédés": CHECKBOX,
     "Header (URL)": URL,
@@ -108,7 +144,7 @@ export function buildAchievementsDbSchema() {
   };
 }
 
-export function buildWishlistDbSchema() {
+export function buildWishlistDbSchema(priceFormat: string) {
   return {
     Jeu: { title: {} },
     "App ID": NUMBER,
@@ -120,9 +156,15 @@ export function buildWishlistDbSchema() {
     Éditeur: TEXT,
     Description: TEXT,
     Gratuit: CHECKBOX,
-    "Prix (€)": NUMBER,
-    "Prix initial (€)": NUMBER,
+    Prix: money(priceFormat),
+    "Prix initial": money(priceFormat),
     "Remise (%)": NUMBER,
+    Tarification: PRICING,
+    Tags: TAGS,
+    "Avis (total)": NUMBER,
+    "Avis positifs (%)": NUMBER,
+    Évaluation: REVIEW_LABEL,
+    "Compatibilité Deck": DECK_COMPATIBILITY,
     Metacritic: NUMBER,
     Recommandations: NUMBER,
     "Total succès": NUMBER,

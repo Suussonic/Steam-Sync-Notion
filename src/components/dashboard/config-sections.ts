@@ -1,7 +1,7 @@
-import type { NotionSyncConfig } from "@/lib/config/sync-config";
+import type { SectionKey } from "@/lib/config/sync-config";
 
 export interface SectionInfo {
-  key: keyof NotionSyncConfig;
+  key: SectionKey;
   title: string;
   description: string;
 }

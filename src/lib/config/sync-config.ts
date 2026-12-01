@@ -1,6 +1,8 @@
 // ─── Notion Sync Configuration ───────────────────────────────────────────────
 // Per-user configuration for which sections to sync and how.
 
+import { DEFAULT_STORE_LOCALE, STORE_COUNTRIES, STORE_LANGUAGES } from "@/lib/config/store-locale";
+
 export type CoverImageType = "header" | "capsule" | "hero" | "icon";
 export type AchievementsMode = "recent" | "all";
 
@@ -76,6 +78,16 @@ export interface CommandsConfig {
   enabled: boolean;
 }
 
+/** Language, region and tags of the Steam Store data written to Notion (not a section: no switch). */
+export interface StoreConfig {
+  /** Steam language name (see STORE_LANGUAGES). */
+  language: string;
+  /** Country code: sets the currency of the prices (see STORE_COUNTRIES). */
+  country: string;
+  /** Number of Steam tags written per game; 0 turns the tags column off. */
+  maxTags: number;
+}
+
 export interface NotionSyncConfig {
   library: LibraryConfig;
   achievements: AchievementsConfig;
@@ -89,7 +101,11 @@ export interface NotionSyncConfig {
   stats: StatsConfig;
   communityItems: CommunityItemsConfig;
   commands: CommandsConfig;
+  store: StoreConfig;
 }
+
+/** The parts of the configuration that are synchronised sections with an on/off switch. */
+export type SectionKey = Exclude<keyof NotionSyncConfig, "store">;
 
 export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
   library:        { enabled: true,  coverImageType: "header", includeDLC: true, includeCommunityItems: true, communityInlineDatabase: false },
@@ -104,6 +120,7 @@ export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
   stats:          { enabled: true },
   communityItems: { enabled: true, maxGames: 100 },
   commands:       { enabled: true },
+  store:          { language: DEFAULT_STORE_LOCALE.language, country: DEFAULT_STORE_LOCALE.country, maxTags: 10 },
 };
 
 /** Fills every missing section and option of a (possibly partial or older) stored configuration. */
@@ -118,8 +135,13 @@ export function resolveSyncConfig(config?: Partial<NotionSyncConfig> | null): No
 const CHOICES: Record<string, readonly string[]> = {
   coverImageType: ["header", "capsule", "hero", "icon"],
   mode: ["recent", "all"],
+  language: STORE_LANGUAGES.map((l) => l.value),
+  country: STORE_COUNTRIES.map((c) => c.value),
 };
-const MAX_GAMES_RANGE = { min: 1, max: 500 };
+const NUMBER_RANGES: Record<string, { min: number; max: number }> = {
+  maxGames: { min: 1, max: 500 },
+  maxTags: { min: 0, max: 20 },
+};
 
 /**
  * Builds a configuration from untrusted input: only known sections and options are kept, with
@@ -139,8 +161,9 @@ export function sanitizeSyncConfig(input: unknown): NotionSyncConfig {
       if (typeof value !== typeof target[option]) continue;
       if (typeof value === "string" && !CHOICES[option]?.includes(value)) continue;
       if (typeof value === "number") {
-        if (!Number.isFinite(value)) continue;
-        target[option] = Math.min(Math.max(Math.round(value), MAX_GAMES_RANGE.min), MAX_GAMES_RANGE.max);
+        const range = NUMBER_RANGES[option];
+        if (!Number.isFinite(value) || !range) continue;
+        target[option] = Math.min(Math.max(Math.round(value), range.min), range.max);
         continue;
       }
       target[option] = value;

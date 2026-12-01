@@ -14,7 +14,6 @@ import type {
 } from "@/lib/steam/api";
 import type { SteamapisAppDetails } from "@/lib/steam/steamapis";
 import { getGameImages } from "@/lib/steam/images";
-import { getStoreItems } from "@/lib/steam/store";
 import { syncLog } from "@/lib/infra/logger";
 import { batchProcess, fetchAllDatabasePages, isPageUnchanged, notionRetry } from "@/lib/notion/client";
 import type { CoverImageType } from "@/lib/config/sync-config";
@@ -23,6 +22,7 @@ import { buildCommunityItemBlocks, syncGameCommunityDatabase } from "@/lib/notio
 import { buildDlcItems, syncGameDlcDatabase, type DlcItem } from "@/lib/notion/sync/dlc";
 import { buildGameImageBlocks, removeLegacyDlcList, replaceGalleryBlocks } from "@/lib/notion/sync/game-page";
 import { buildGameProperties, resolveCoverUrl } from "@/lib/notion/sync/game-properties";
+import type { StoreExtras } from "@/lib/notion/sync/item-properties";
 import { checkboxProperty, numberProperty, richText, textProperty } from "@/lib/notion/sync/upsert";
 
 /** Steam data indexed by app id, fetched before the library is written. */
@@ -30,6 +30,8 @@ export interface LibraryContext {
   recentByAppId: Map<number, RecentlyPlayedGame>;
   achievements: Map<number, GameAchievements>;
   storeDetails: Map<number, AppDetails>;
+  /** Batch store data: tags, reviews, Steam Deck verdict and image assets. */
+  storeExtras: StoreExtras;
   playerCounts: Map<number, number>;
   steamapisDetails: Map<number, SteamapisAppDetails>;
   dlcDetails: Map<number, DlcDetail[]>;
@@ -39,6 +41,8 @@ export interface LibraryContext {
 /** Per-user switches that change how much work a game page needs. */
 export interface LibraryOptions {
   coverImageType: CoverImageType;
+  /** Notion number format of the price columns (the currency of the configured country). */
+  priceFormat: string;
   /** Create the inline per-game community database (one row per item, slow). */
   includeCommunityDb: boolean;
   /** Create the inline DLC table. */
@@ -109,12 +113,13 @@ async function syncDlcTable(
   appId: number,
   dlcItems: DlcItem[],
   existing: ExistingGame | undefined,
-  includeDlcDb: boolean
+  includeDlcDb: boolean,
+  priceFormat: string
 ): Promise<Properties> {
   const hasTable = !!existing?.galleryV5 && !!existing.dlcDbId;
   if (dlcItems.length === 0 || !(includeDlcDb || hasTable)) return {};
   try {
-    const dbId = await syncGameDlcDatabase(notion, pageId, dlcItems, existing?.dlcDbId);
+    const dbId = await syncGameDlcDatabase(notion, pageId, dlcItems, existing?.dlcDbId, priceFormat);
     return !existing?.galleryV5 || dbId !== existing.dlcDbId
       ? { "Galerie v5": { checkbox: true }, "DLC DB": richText(dbId) }
       : {};
@@ -224,9 +229,6 @@ export async function syncGames(
 
   const ownedAppIds = new Set(ownedGames.map((g) => g.appid));
 
-  // One batched store request warms the cache so per-game image lookups cost nothing
-  await getStoreItems(ownedGames.map((g) => g.appid)).catch(() => undefined);
-
   let synced = 0;
   let skipped = 0;
   await batchProcess(ownedGames, 5, 1200, async (game) => {
@@ -234,7 +236,11 @@ export async function syncGames(
     const ach = ctx.achievements.get(game.appid);
     const store = ctx.storeDetails.get(game.appid);
     const communityItems = ctx.community.get(game.appid) ?? [];
-    const images = await getGameImages(game.appid, { iconHash: game.img_icon_url || undefined });
+    // The store item is already loaded (in the configured language): no extra lookup per game
+    const images = await getGameImages(game.appid, {
+      iconHash: game.img_icon_url || undefined,
+      storeItem: ctx.storeExtras.items.get(game.appid) ?? null,
+    });
     const dlcItems = buildDlcItems({
       gameAppId: game.appid,
       store,
@@ -250,7 +256,8 @@ export async function syncGames(
       ach,
       store,
       ctx.playerCounts.get(game.appid),
-      ctx.steamapisDetails.get(game.appid)
+      ctx.steamapisDetails.get(game.appid),
+      ctx.storeExtras
     );
     const coverUrl = resolveCoverUrl(opts.coverImageType, game.appid, images, store);
 
@@ -299,7 +306,7 @@ export async function syncGames(
       }
     }
 
-    const dlcMarkers = await syncDlcTable(notion, pageId, game.appid, dlcItems, existing, opts.includeDlcDb);
+    const dlcMarkers = await syncDlcTable(notion, pageId, game.appid, dlcItems, existing, opts.includeDlcDb, opts.priceFormat);
 
     const achievements = await syncAchievementsTable(
       notion, pageId, game.appid, ach, existing, opts.achievementsInGamePages

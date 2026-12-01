@@ -8,14 +8,17 @@
 
 import { peekCache, storeCache, HOUR } from "@/lib/infra/cache";
 import { fetchJson, mapLimit } from "@/lib/infra/http";
+import { DEFAULT_STORE_LOCALE, localeKey, type StoreLocale } from "@/lib/config/store-locale";
 import type { AppDetails } from "@/lib/steam/api";
 
 const ASSET_BASE = "https://shared.akamai.steamstatic.com/store_item_assets/";
 const ITEMS_URL = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1";
 const BATCH_SIZE = 100;
 const ITEM_TTL = 12 * HOUR;
+/** Most popular tags requested per app; the sync keeps as many as the user configured. */
+const TAGS_PER_ITEM = 20;
 /** Bump the version whenever the StoreItem shape changes so stale cache files are ignored. */
-const itemKey = (language: string, appId: number) => `store-item:v3:${language}:${appId}`;
+const itemKey = (locale: StoreLocale, appId: number) => `store-item:v4:${localeKey(locale)}:${appId}`;
 
 export interface StoreItemAssets {
   header?: string;
@@ -83,8 +86,22 @@ export interface StoreItem {
   reviews?: { percentPositive: number; count: number; label: string };
   /** 3 = verified, 2 = playable, 1 = unsupported, 0 = unknown. */
   deckCategory?: number;
+  /** Steam tag ids, most popular first (names come from `getTagNames`). */
+  tagIds: number[];
   /** Steam feature category 29: the game has trading cards. */
   hasTradingCards: boolean;
+}
+
+const DECK_LABELS: Record<number, string> = {
+  3: "Vérifié",
+  2: "Jouable",
+  1: "Non pris en charge",
+  0: "Inconnu",
+};
+
+/** French label of a Steam Deck compatibility category ("Inconnu" when Steam has no verdict). */
+export function deckCompatibilityLabel(category: number | undefined): string {
+  return DECK_LABELS[category ?? 0] ?? "Inconnu";
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -145,6 +162,7 @@ function toStoreItem(raw: any): StoreItem | null {
         }
       : undefined,
     deckCategory: raw.platforms?.steam_deck_compat_category,
+    tagIds: Array.isArray(raw.tagids) ? raw.tagids.filter((id: unknown) => typeof id === "number") : [],
     hasTradingCards: featureCategories(raw.categories?.feature_categoryids).includes(29),
   };
 }
@@ -157,10 +175,10 @@ function featureCategories(value: unknown): number[] {
   return [];
 }
 
-function buildItemsUrl(appIds: number[], language: string): string {
+function buildItemsUrl(appIds: number[], locale: StoreLocale): string {
   const input = {
     ids: appIds.map((appid) => ({ appid })),
-    context: { language, country_code: "FR", steam_realm: 1 },
+    context: { language: locale.language, country_code: locale.country, steam_realm: 1 },
     data_request: {
       include_basic_info: true,
       include_assets: true,
@@ -168,6 +186,7 @@ function buildItemsUrl(appIds: number[], language: string): string {
       include_platforms: true,
       include_screenshots: true,
       include_reviews: true,
+      include_tag_count: TAGS_PER_ITEM,
     },
   };
   return `${ITEMS_URL}?input_json=${encodeURIComponent(JSON.stringify(input))}`;
@@ -179,14 +198,14 @@ function buildItemsUrl(appIds: number[], language: string): string {
  */
 export async function getStoreItems(
   appIds: number[],
-  language = "french"
+  locale: StoreLocale = DEFAULT_STORE_LOCALE
 ): Promise<Map<number, StoreItem>> {
   const result = new Map<number, StoreItem>();
   const missing: number[] = [];
 
   await Promise.all(
     [...new Set(appIds)].map(async (id) => {
-      const hit = await peekCache<StoreItem | false>(itemKey(language, id));
+      const hit = await peekCache<StoreItem | false>(itemKey(locale, id));
       if (hit) result.set(id, hit);
       else if (hit === undefined) missing.push(id);
     })
@@ -199,7 +218,7 @@ export async function getStoreItems(
 
   await mapLimit(batches, 3, async (batch) => {
     const data = await fetchJson<{ response?: { store_items?: unknown[] } }>(
-      buildItemsUrl(batch, language),
+      buildItemsUrl(batch, locale),
       { timeoutMs: 20_000 }
     );
     const items = data?.response?.store_items;
@@ -211,19 +230,19 @@ export async function getStoreItems(
       if (!item) continue;
       found.add(item.appid);
       result.set(item.appid, item);
-      storeCache(itemKey(language, item.appid), ITEM_TTL, item);
+      storeCache(itemKey(locale, item.appid), ITEM_TTL, item);
     }
     // Remember unknown apps so we don't ask again on every sync
     for (const id of batch) {
-      if (!found.has(id)) storeCache(itemKey(language, id), ITEM_TTL, false);
+      if (!found.has(id)) storeCache(itemKey(locale, id), ITEM_TTL, false);
     }
   });
 
   return result;
 }
 
-export async function getStoreItem(appId: number, language = "french"): Promise<StoreItem | null> {
-  return (await getStoreItems([appId], language)).get(appId) ?? null;
+export async function getStoreItem(appId: number, locale: StoreLocale = DEFAULT_STORE_LOCALE): Promise<StoreItem | null> {
+  return (await getStoreItems([appId], locale)).get(appId) ?? null;
 }
 
 /**
@@ -248,7 +267,7 @@ export function storeItemToAppDetails(item: StoreItem): AppDetails {
     is_free: item.isFree,
     price_overview: hasPrice
       ? {
-          currency: "EUR",
+          currency: "",
           initial: item.priceInitialCents ?? item.priceFinalCents!,
           final: item.priceFinalCents!,
           discount_percent: item.discountPct ?? 0,

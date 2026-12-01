@@ -23,6 +23,7 @@
 
 import type { SteamProfile } from "@/lib/auth/steam-openid";
 import { resolveSyncConfig, type NotionSyncConfig } from "@/lib/config/sync-config";
+import { priceNumberFormat } from "@/lib/config/store-locale";
 import { closeSyncLog, initSyncLog, syncLog } from "@/lib/infra/logger";
 import type { CommunityItem } from "@/lib/steam/api";
 import { createNotionClient } from "@/lib/notion/client";
@@ -135,6 +136,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
 
     // Phase 2: Notion scaffolding
     report("Préparation de la structure Notion...");
+    const priceFormat = priceNumberFormat(cfg.store.country);
     const mainPage = await findOrCreateMainPage(notion, options.existingPageId);
 
     const database = (enabled: boolean, existing: string | undefined, title: string, schema: Record<string, unknown>) =>
@@ -155,9 +157,9 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
       communityItemsDbId,
       commandsDbId,
     ] = await Promise.all([
-      database(cfg.library.enabled, options.existingLibraryDbId, "Bibliothèque Steam", buildLibraryDbSchema()),
+      database(cfg.library.enabled, options.existingLibraryDbId, "Bibliothèque Steam", buildLibraryDbSchema(priceFormat)),
       database(cfg.achievements.enabled, options.existingAchievementsDbId, "Succès", buildAchievementsDbSchema()),
-      database(cfg.wishlist.enabled, options.existingWishlistDbId, "Liste de souhaits", buildWishlistDbSchema()),
+      database(cfg.wishlist.enabled, options.existingWishlistDbId, "Liste de souhaits", buildWishlistDbSchema(priceFormat)),
       database(cfg.friends.enabled, options.existingFriendsDbId, "Amis", buildFriendsDbSchema()),
       database(cfg.badges.enabled, options.existingBadgesDbId, "Badges Steam", buildBadgesDbSchema()),
       database(cfg.inventory.enabled, options.existingInventoryDbId, "Inventaire Steam", buildInventoryDbSchema()),
@@ -185,6 +187,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
           recentByAppId: new Map(data.recentGames.map((g) => [g.appid, g])),
           achievements: data.achievements,
           storeDetails: data.storeDetails,
+          storeExtras: data.storeExtras,
           playerCounts: data.playerCounts,
           steamapisDetails: data.steamapisDetails,
           dlcDetails: data.dlcDetails,
@@ -192,6 +195,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
         },
         {
           coverImageType: cfg.library.coverImageType,
+          priceFormat,
           includeCommunityDb: cfg.library.communityInlineDatabase,
           includeDlcDb: cfg.library.includeDLC,
           achievementsInGamePages: cfg.achievements.enabled && cfg.achievements.inGamePages,
@@ -209,7 +213,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
     let wishlistCount = 0;
     if (cfg.wishlist.enabled && data.wishlist.length > 0) {
       report(`Synchronisation de la liste de souhaits (${data.wishlist.length} jeux)...`);
-      wishlistCount = await syncWishlist(notion, wishlistDbId, data.wishlist, data.storeDetails, report);
+      wishlistCount = await syncWishlist(notion, wishlistDbId, data.wishlist, data.storeDetails, data.storeExtras, report);
     }
 
     let friendsCount = 0;

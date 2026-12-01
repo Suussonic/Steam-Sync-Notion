@@ -148,12 +148,12 @@ export function buildDlcItems({
   });
 }
 
-function buildDlcDbSchema() {
+function buildDlcDbSchema(priceFormat: string) {
   return {
     Nom: { title: {} },
     "App ID": { number: { format: "number" as const } },
-    "Prix (€)": { number: { format: "number" as const } },
-    "Prix initial (€)": { number: { format: "number" as const } },
+    Prix: { number: { format: priceFormat } },
+    "Prix initial": { number: { format: priceFormat } },
     "Remise (%)": { number: { format: "number" as const } },
     "Date de sortie": { date: {} },
     Possédé: { checkbox: {} },
@@ -178,9 +178,9 @@ function buildDlcPageProperties(dlc: DlcItem): Record<string, any> {
   if (dlc.owned) props["Possédé"] = { checkbox: true };
   if (dlc.releaseDate) props["Date de sortie"] = { date: { start: dlc.releaseDate } };
   if (!dlc.isFree) {
-    if (dlc.priceFinalCents != null) props["Prix (€)"] = { number: dlc.priceFinalCents / 100 };
+    if (dlc.priceFinalCents != null) props["Prix"] = { number: dlc.priceFinalCents / 100 };
     if (dlc.priceInitialCents != null && dlc.priceInitialCents !== dlc.priceFinalCents) {
-      props["Prix initial (€)"] = { number: dlc.priceInitialCents / 100 };
+      props["Prix initial"] = { number: dlc.priceInitialCents / 100 };
     }
     if (dlc.discountPct != null && dlc.discountPct > 0) props["Remise (%)"] = { number: dlc.discountPct };
   }
@@ -215,14 +215,15 @@ export async function syncGameDlcDatabase(
   notion: Client,
   gamePageId: string,
   dlcItems: DlcItem[],
-  existingDlcDbId?: string
+  existingDlcDbId: string | undefined,
+  priceFormat: string
 ): Promise<string> {
   const dbId = await findOrCreateInlineDatabase(
     notion,
     gamePageId,
     existingDlcDbId,
     DLC_TABLE_TITLE,
-    buildDlcDbSchema()
+    buildDlcDbSchema(priceFormat)
   );
 
   await upsertPages({

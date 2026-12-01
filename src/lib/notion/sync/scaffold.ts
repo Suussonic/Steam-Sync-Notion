@@ -5,6 +5,7 @@
 import type { Client } from "@notionhq/client";
 import type { CreatePageParameters, PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
 import { notionRetry } from "@/lib/notion/client";
+import { RENAMED_PROPERTIES } from "@/lib/notion/sync/schemas";
 import { syncLog } from "@/lib/infra/logger";
 
 export const MAIN_PAGE_TITLE = "Steam Sync Notion";
@@ -224,6 +225,25 @@ export async function addMissingDatabaseProperties(
         updates[key] = value;
         effectiveKeys.add(key);
       }
+    }
+
+    // Renamed columns keep their data: rename in place unless the new name already exists
+    const legacyNameOf = new Map(Object.entries(RENAMED_PROPERTIES).map(([legacy, current]) => [current, legacy]));
+    for (const [key, value] of Object.entries(desiredSchema)) {
+      const legacy = legacyNameOf.get(key);
+      if (!legacy || !existing[legacy] || existing[key] || isTitle(value)) continue;
+      delete updates[key];
+      updates[legacy] = { name: key };
+    }
+
+    // A price column follows the currency of the configured country
+    for (const [key, value] of Object.entries(desiredSchema)) {
+      const format: string | undefined = value?.number?.format;
+      if (!format || format === "number") continue;
+      const current = existing[key] ?? existing[legacyNameOf.get(key) ?? ""];
+      if (current?.type !== "number" || current.number?.format === format) continue;
+      const target = existing[key] ? key : legacyNameOf.get(key)!;
+      updates[target] = { ...updates[target], number: { format } };
     }
 
     if (Object.keys(updates).length > 0) {

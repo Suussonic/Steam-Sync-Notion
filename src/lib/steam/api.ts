@@ -6,6 +6,7 @@
 import { syncLog } from "@/lib/infra/logger";
 import { cached, peekCache, storeCache, HOUR, DAY, MINUTE } from "@/lib/infra/cache";
 import { createPacer, fetchJson, fetchRetry, mapLimit, readJson } from "@/lib/infra/http";
+import { DEFAULT_STORE_LOCALE, localeKey, type StoreLocale } from "@/lib/config/store-locale";
 import { getStoreItem, getStoreItems, storeItemToAppDetails, type StoreImage } from "@/lib/steam/store";
 import { consumeSteamApiCall } from "@/lib/steam/quota";
 
@@ -353,9 +354,10 @@ const MAX_LIVE_APP_DETAILS = 150;
  * no data for this app) or `{ rateLimited: true }` when Steam refused to answer.
  */
 async function fetchAppDetailsOnce(
-  appId: number
+  appId: number,
+  locale: StoreLocale
 ): Promise<{ details: AppDetails | null; rateLimited?: boolean; transient?: boolean }> {
-  const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=fr&l=french`;
+  const url = `https://store.steampowered.com/api/appdetails?appids=${appId}&cc=${locale.country.toLowerCase()}&l=${locale.language}`;
   if (storePacer.backlog() > STORE_MAX_BACKLOG_MS) return { details: null, rateLimited: true };
   try {
     const res = await fetchRetry(url, {
@@ -383,8 +385,8 @@ async function fetchAppDetailsOnce(
  * Falls back to the batch store endpoint when appdetails is rate-limited.
  * Returns null if the game is not found or the API is unavailable.
  */
-export async function getAppDetails(appId: number): Promise<AppDetails | null> {
-  return (await getBulkAppDetails([appId])).get(appId) ?? null;
+export async function getAppDetails(appId: number, locale: StoreLocale = DEFAULT_STORE_LOCALE): Promise<AppDetails | null> {
+  return (await getBulkAppDetails([appId], undefined, locale)).get(appId) ?? null;
 }
 
 // ─── Badges & XP ─────────────────────────────────────────────────────────────
@@ -713,15 +715,17 @@ export async function getWorkshopItems(
  */
 export async function getBulkAppDetails(
   appIds: number[],
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  locale: StoreLocale = DEFAULT_STORE_LOCALE
 ): Promise<Map<number, AppDetails>> {
   const result = new Map<number, AppDetails>();
   const unique = [...new Set(appIds)];
   if (unique.length === 0) return result;
 
-  syncLog(`[StoreAPI] getBulkAppDetails: ${unique.length} jeux à récupérer`);
+  syncLog(`[StoreAPI] getBulkAppDetails: ${unique.length} jeux à récupérer (${localeKey(locale)})`);
 
-  const cacheKey = (id: number) => `app-details:${id}`;
+  // Names, prices and descriptions depend on the language and country: they are part of the key
+  const cacheKey = (id: number) => `app-details:${localeKey(locale)}:${id}`;
   const toFetch: number[] = [];
   const fallback: number[] = [];
 
@@ -746,7 +750,7 @@ export async function getBulkAppDetails(
       fallback.push(id);
       return;
     }
-    const { details, rateLimited: limited, transient } = await fetchAppDetailsOnce(id);
+    const { details, rateLimited: limited, transient } = await fetchAppDetailsOnce(id, locale);
     if (limited) {
       rateLimited = true;
       syncLog(`[StoreAPI] HTTP 429 — bascule sur l'API batch pour les jeux restants`);
@@ -763,7 +767,7 @@ export async function getBulkAppDetails(
   });
 
   if (fallback.length > 0) {
-    const items = await getStoreItems(fallback);
+    const items = await getStoreItems(fallback, locale);
     for (const [id, item] of items) {
       if (!item.visible) continue;
       const partial = storeItemToAppDetails(item);
@@ -1380,13 +1384,14 @@ export interface DlcDetail {
  * (The former GetDLCForApps endpoint answers with an HTML page and no longer works.)
  */
 export async function getDlcForApps(
-  dlcIdsByGame: Map<number, number[]>
+  dlcIdsByGame: Map<number, number[]>,
+  locale: StoreLocale = DEFAULT_STORE_LOCALE
 ): Promise<Map<number, DlcDetail[]>> {
   const result = new Map<number, DlcDetail[]>();
   const allDlcIds = [...new Set([...dlcIdsByGame.values()].flat())];
   if (allDlcIds.length === 0) return result;
 
-  const items = await getStoreItems(allDlcIds);
+  const items = await getStoreItems(allDlcIds, locale);
   syncLog(`[DLC] ${items.size}/${allDlcIds.length} DLC résolus via l'API batch`);
 
   for (const [gameId, dlcIds] of dlcIdsByGame) {

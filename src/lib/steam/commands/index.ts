@@ -34,7 +34,7 @@ import {
   getSteamNews,
   type AppDetails,
 } from "@/lib/steam/api";
-import { getStoreItem, searchStoreGames, type StoreItem } from "@/lib/steam/store";
+import { deckCompatibilityLabel, getStoreItem, searchStoreGames, type StoreItem } from "@/lib/steam/store";
 import { resolveGameImage, type ImageKind } from "@/lib/steam/images";
 import { SteamQuotaError } from "@/lib/steam/quota";
 
@@ -327,13 +327,6 @@ function priceOf(item: StoreItem | null, details: AppDetails | null): string {
   return "Prix indisponible";
 }
 
-const DECK_LABEL: Record<number, string> = {
-  3: "Vérifié",
-  2: "Jouable",
-  1: "Non pris en charge",
-  0: "Inconnu",
-};
-
 function platformsOf(item: StoreItem | null, details: AppDetails | null): string {
   const p = details?.platforms ?? item?.platforms;
   if (!p) return "Inconnu";
@@ -458,7 +451,7 @@ async function runGameCommand(
       return cats.length ? text(cats.join(" · ")) : fail(command, "Fonctionnalités indisponibles pour ce jeu.");
     }
     case "deck":
-      return text(item?.deckCategory != null ? DECK_LABEL[item.deckCategory] ?? "Inconnu" : "Inconnu");
+      return text(deckCompatibilityLabel(item?.deckCategory));
     case "dlc": {
       const count = details?.dlc?.length ?? 0;
       return text(count > 0 ? `${count} DLC` : "Aucun DLC", `${storeUrl}#game_area_dlc_list`);

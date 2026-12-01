@@ -38,6 +38,9 @@ import {
   type SteamapisAppDetails,
 } from "@/lib/steam/steamapis";
 import { mapLimit } from "@/lib/infra/http";
+import { getStoreItems } from "@/lib/steam/store";
+import { getTagNames } from "@/lib/steam/tags";
+import type { StoreExtras } from "@/lib/notion/sync/item-properties";
 import type { NotionSyncConfig } from "@/lib/config/sync-config";
 import { fetchAchievementsForGames, type GameAchievements } from "@/lib/notion/sync/achievements";
 import type { GameStats } from "@/lib/notion/sync/collections";
@@ -51,6 +54,7 @@ export interface SteamData {
   bans: PlayerBans | null;
   wishlist: WishlistItem[];
   storeDetails: Map<number, AppDetails>;
+  storeExtras: StoreExtras;
   steamapisDetails: Map<number, SteamapisAppDetails>;
   playerCounts: Map<number, number>;
   achievements: Map<number, GameAchievements>;
@@ -80,15 +84,38 @@ async function fetchStoreDetails(
   if (!cfg.library.enabled && !cfg.wishlist.enabled) return new Map();
 
   report("Récupération des métadonnées Store (tous les jeux)...");
-  const appIds = [
+  const appIds = storeAppIds(ownedGames, wishlist, cfg);
+  const details = await getBulkAppDetails(appIds, report, cfg.store);
+  report(`Métadonnées récupérées pour ${details.size}/${appIds.length} jeux.`);
+  return details;
+}
+
+function storeAppIds(ownedGames: OwnedGame[], wishlist: WishlistItem[], cfg: NotionSyncConfig): number[] {
+  return [
     ...new Set([
       ...(cfg.library.enabled ? ownedGames.map((g) => g.appid) : []),
       ...(cfg.wishlist.enabled ? wishlist.map((w) => w.appid) : []),
     ]),
   ];
-  const details = await getBulkAppDetails(appIds, report);
-  report(`Métadonnées récupérées pour ${details.size}/${appIds.length} jeux.`);
-  return details;
+}
+
+/**
+ * Tags, reviews, Steam Deck verdict and image assets from the batch store request (100 games per
+ * call), and the table of tag names. Both are optional: without them the sync still writes everything else.
+ */
+async function fetchStoreExtras(
+  ownedGames: OwnedGame[],
+  wishlist: WishlistItem[],
+  cfg: NotionSyncConfig
+): Promise<StoreExtras> {
+  const appIds = storeAppIds(ownedGames, wishlist, cfg);
+  if (appIds.length === 0) return { items: new Map(), tagNames: new Map(), maxTags: 0 };
+
+  const [items, tagNames] = await Promise.all([
+    getStoreItems(appIds, cfg.store).catch(() => new Map()),
+    cfg.store.maxTags > 0 ? getTagNames(cfg.store.language).catch(() => new Map<number, string>()) : new Map<number, string>(),
+  ]);
+  return { items, tagNames, maxTags: cfg.store.maxTags };
 }
 
 /** Richer app details through steamapis.com, for the games played recently. */
@@ -162,7 +189,7 @@ async function fetchDlcDetails(
   if (dlcIdsByGame.size === 0) return new Map();
 
   report(`Récupération des DLC pour ${dlcIdsByGame.size} jeux...`);
-  const details = await getDlcForApps(dlcIdsByGame);
+  const details = await getDlcForApps(dlcIdsByGame, cfg.store);
   report(`DLC récupérés pour ${details.size} jeux.`);
   return details;
 }
@@ -230,8 +257,9 @@ export async function collectSteamData(steamId: string, cfg: NotionSyncConfig, r
   report(`${ownedGames.length} jeux · ${recentGames.length} récents · Niveau ${steamLevel}`);
 
   const storeTask = fetchStoreDetails(ownedGames, wishlist, cfg, report);
-  const [storeDetails, steamapisDetails, playerCounts, achievements, dlcDetails, community] = await Promise.all([
+  const [storeDetails, storeExtras, steamapisDetails, playerCounts, achievements, dlcDetails, community] = await Promise.all([
     storeTask,
+    fetchStoreExtras(ownedGames, wishlist, cfg),
     fetchSteamapisDetails(ownedGames, recentGames, cfg, report),
     fetchPlayerCounts(recentGames, cfg),
     fetchAchievements(steamId, ownedGames, cfg, report),
@@ -277,6 +305,7 @@ export async function collectSteamData(steamId: string, cfg: NotionSyncConfig, r
     bans,
     wishlist,
     storeDetails,
+    storeExtras,
     steamapisDetails,
     playerCounts,
     achievements,

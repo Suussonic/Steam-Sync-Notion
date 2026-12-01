@@ -14,7 +14,8 @@ import {
 import type { SteamapisAppDetails } from "@/lib/steam/steamapis";
 import type { ImageKind } from "@/lib/steam/images";
 import type { CoverImageType } from "@/lib/config/sync-config";
-import { categoryNames, releaseDateProperties } from "@/lib/notion/sync/format";
+import { releaseDateProperties, categoryNames } from "@/lib/notion/sync/format";
+import { EMPTY_STORE_EXTRAS, priceProperties, storeItemProperties, type StoreExtras } from "@/lib/notion/sync/item-properties";
 import { isoDate, richText, titleText } from "@/lib/notion/sync/upsert";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -89,9 +90,7 @@ function addStoreDetails(props: Properties, store: AppDetails): void {
   if (store.short_description) props.Description = richText(store.short_description);
 
   props.Gratuit = { checkbox: store.is_free };
-  // A free game is priced 0, so a game that became free does not keep its old price
-  if (store.is_free) props["Prix (€)"] = { number: 0 };
-  else if (store.price_overview) props["Prix (€)"] = { number: store.price_overview.final / 100 };
+  Object.assign(props, priceProperties(store));
 
   if (store.categories?.length) {
     const names = categoryNames(store.categories);
@@ -127,7 +126,7 @@ function addSteamapisDetails(props: Properties, details: SteamapisAppDetails, ha
   if (details.publishers?.length) props["Éditeur"] = richText(details.publishers.join(", "));
   if (details.metacritic?.score != null) props.Metacritic = { number: details.metacritic.score };
   props.Gratuit = { checkbox: details.isFree };
-  if (!details.isFree && details.priceOverview?.final != null) props["Prix (€)"] = { number: details.priceOverview.final / 100 };
+  if (!details.isFree && details.priceOverview?.final != null) props["Prix"] = { number: details.priceOverview.final / 100 };
 }
 
 export function buildGameProperties(
@@ -137,7 +136,8 @@ export function buildGameProperties(
   ach?: { unlocked: number; total: number },
   store?: AppDetails,
   playerCount?: number,
-  steamapis?: SteamapisAppDetails
+  steamapis?: SteamapisAppDetails,
+  extras: StoreExtras = EMPTY_STORE_EXTRAS
 ): Properties {
   const props: Properties = {
     Jeu: titleText(game.name),
@@ -157,6 +157,7 @@ export function buildGameProperties(
 
   if (store) addStoreDetails(props, store);
   if (steamapis) addSteamapisDetails(props, steamapis, !!store);
+  Object.assign(props, storeItemProperties(extras.items.get(game.appid), extras));
 
   // Only verified image URLs (store asset list, then checked CDN paths): Notion never shows a broken image
   const header = store?.header_image ?? images.header ?? getGameHeaderImageUrl(game.appid);

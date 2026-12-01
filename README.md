@@ -11,6 +11,7 @@ Synchronise ta bibliothèque Steam, tes succès, tes badges et ton inventaire ve
 
 - **Synchronisation** : une page « Steam Sync Notion » contenant une base par section (bibliothèque, succès, liste de souhaits, amis, badges, inventaire, Workshop, groupes, statistiques, objets de communauté) et une page de profil.
 - **Pages de jeu** : galerie d'images vérifiées, tableau des DLC (nom, prix, date, toutes leurs images), tableau de tous les succès (image, description, taux d'obtention, rareté) et objets de communauté.
+- **Données Store** : tags, avis, compatibilité Steam Deck, prix et promotions, dates de sortie, dans la langue et la devise de ton choix.
 - **Commandes** : `/steam gamename:cyberpunk header`, `/steam gameid:730 players`, `/steam me profile`... écrites dans une page Notion, une base de commandes ou une URL.
 - **Tableau de bord** : connexion Steam et Notion, configuration par section, progression en direct, console de commandes.
 
@@ -36,7 +37,7 @@ Scripts : `npm run dev`, `npm run build`, `npm start`, `npm run lint`, `npm run 
 
 ## Versions
 
-Version actuelle : **1.0.1** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
+Version actuelle : **1.1.0** (définie dans `package.json`, reprise dans le `User-Agent` des requêtes sortantes). Les changements de chaque version sont listés dans [CHANGELOG.md](CHANGELOG.md).
 
 ## Variables d'environnement
 
@@ -105,6 +106,26 @@ La synchronisation ne décoche jamais une case. Elle ne coche que ce qu'elle peu
 
 **Mise à jour depuis une ancienne version.** Les anciennes pages contenaient en plus une liste à puces des DLC, qui doublonnait le tableau. Elle est retirée une seule fois par page (marqueur `DLC v3`) : seuls le titre « DLC (x possédés / y au total) » et les puces qui pointent vers le Store sont supprimés. Les lignes DLC existantes reçoivent leurs images au passage. Cette première synchronisation est plus longue, car Notion limite à environ 3 requêtes par seconde.
 
+## Données de jeux dans Notion
+
+Les bases **Bibliothèque** et **Liste de souhaits** ont les mêmes colonnes de données Store :
+
+| Colonne | Contenu |
+|---------|---------|
+| Tags | Les tags Steam du jeu (Monde ouvert, RPG...), du plus populaire au moins populaire ; 0, 5, 10 ou 20 par jeu |
+| Avis (total), Avis positifs (%), Évaluation | Nombre d'avis, part d'avis positifs et libellé Steam (« Très positives ») |
+| Compatibilité Deck | Vérifié, Jouable, Non pris en charge ou Inconnu |
+| Prix, Prix initial, Remise (%), Tarification | Prix payé, prix avant promotion, remise et Gratuit / Payant / En promotion ; un jeu gratuit vaut 0 |
+| Date de sortie, Sortie prévue | Un jeu sorti remplit « Date de sortie » ; un jeu à venir remplit « Sortie prévue » |
+
+**Langue et région.** Dans « Configurer », la langue règle les noms, descriptions et tags ; le pays règle les prix, en devise locale (la colonne prend le format de devise Notion du pays : euro, dollar, livre, franc suisse, yen...). Seuls les pays dont Steam facture dans la monnaie du pays sont proposés. Défaut : français, France (EUR).
+
+**Tags sans connexion Steam.** Les tags viennent de `IStoreService/GetTagList` (noms traduits) et de `IStoreBrowseService/GetItems` (identifiants par jeu), sans clé ni compte : aucun mot de passe Steam n'est demandé.
+
+**Nombre exact d'avis positifs et négatifs.** Il n'est pas disponible : `store.steampowered.com/appreviews` répond par une redirection vers la page d'accueil du Store (vérifié le 2026-12-01). Seuls le total, le pourcentage et le libellé de Steam sont fournis.
+
+**Mise à jour depuis la 1.0.** Les colonnes « Prix (€) » et « Prix initial (€) » sont renommées en « Prix » et « Prix initial » dans Notion, avec leurs valeurs conservées, y compris dans les tableaux DLC. Les nouvelles colonnes sont ajoutées à la première synchronisation.
+
 ## Structure du projet
 
 ```
@@ -154,7 +175,7 @@ src/
 - Un compteur s'arrête à 90 000 appels par jour (limite Valve : 100 000). Avec `KV_REST_API_URL` et `KV_REST_API_TOKEN`, les appels de toutes les instances serveur sont additionnés ; sans stockage partagé, le compteur est propre à chaque processus. Les erreurs 429 déclenchent un recul exponentiel.
 - Les requêtes s'identifient avec un `User-Agent` honnête (`SteamSyncNotion/<version>`).
 - Le bouton officiel « Sign in through Steam » est utilisé ; les pages indiquent l'origine des données, la non-affiliation et renvoient vers la politique de confidentialité.
-- Certaines sources ne font pas partie de l'API Web documentée : Store (`appdetails`, `storesearch`, `IStoreBrowseService/GetItems`), pages de la Communauté (cartes, inventaire, groupes) et Marché (`priceoverview`). Elles sont utilisées avec cache et cadence limitée, et sont à confirmer avec Valve avant une publication officielle.
+- Certaines sources ne font pas partie de l'API Web documentée : Store (`appdetails`, `storesearch`, `IStoreBrowseService/GetItems`, `IStoreService/GetTagList`), pages de la Communauté (cartes, inventaire, groupes) et Marché (`priceoverview`). Elles sont utilisées avec cache et cadence limitée, et sont à confirmer avec Valve avant une publication officielle.
 
 **Notion (documentation développeur)**
 

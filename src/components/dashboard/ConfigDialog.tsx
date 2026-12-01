@@ -11,6 +11,7 @@ import {
   type CoverImageType,
   type NotionSyncConfig,
 } from "@/lib/config/sync-config";
+import { STORE_COUNTRIES, STORE_LANGUAGES } from "@/lib/config/store-locale";
 import { SYNC_SECTIONS } from "@/components/dashboard/config-sections";
 
 interface Props {
@@ -166,6 +167,52 @@ export default function ConfigDialog({ config, onClose, onSaved }: Props) {
         </header>
 
         <div className="divide-y divide-line overflow-y-auto px-5">
+          <div className="py-4">
+            <p className="text-sm font-medium text-ink">Langue et région des données</p>
+            <p className="mt-0.5 text-xs leading-relaxed text-faint">
+              Noms, descriptions et tags dans la langue choisie ; les prix sont ceux du Store du pays choisi, dans sa devise.
+            </p>
+            <div className="mt-3 space-y-2.5 rounded-lg bg-white/[0.03] p-3">
+              <OptionRow label="Langue">
+                <Select
+                  aria-label="Langue des données"
+                  value={draft.store.language}
+                  onChange={(e) => setOption("store", "language", e.target.value)}
+                >
+                  {STORE_LANGUAGES.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </Select>
+              </OptionRow>
+              <OptionRow label="Pays (devise des prix)">
+                <Select
+                  aria-label="Pays des prix"
+                  value={draft.store.country}
+                  onChange={(e) => setOption("store", "country", e.target.value)}
+                >
+                  {STORE_COUNTRIES.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </Select>
+              </OptionRow>
+              <OptionRow label="Tags Steam par jeu">
+                <Select
+                  aria-label="Nombre de tags par jeu"
+                  value={draft.store.maxTags}
+                  onChange={(e) => setOption("store", "maxTags", Number(e.target.value))}
+                >
+                  <option value={0}>Aucun</option>
+                  <option value={5}>5</option>
+                  <option value={10}>10 (défaut)</option>
+                  <option value={20}>20</option>
+                </Select>
+              </OptionRow>
+            </div>
+          </div>
           {SYNC_SECTIONS.map(({ key, title, description }) => {
             const enabled = draft[key].enabled;
             const options = enabled ? renderOptions(key) : null;

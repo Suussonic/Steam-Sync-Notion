@@ -12,6 +12,7 @@ import {
   type WishlistItem,
 } from "@/lib/steam/api";
 import { categoryNames, releaseDateProperties } from "@/lib/notion/sync/format";
+import { priceProperties, storeItemProperties, type StoreExtras } from "@/lib/notion/sync/item-properties";
 import { isoDate, numberProperty, richText, titleText, upsertPages } from "@/lib/notion/sync/upsert";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -25,6 +26,7 @@ function storeProperties(store: AppDetails | undefined, appId: number): Record<s
 
   const props: Record<string, any> = {
     Gratuit: { checkbox: store.is_free },
+    ...priceProperties(store),
     "Header (URL)": { url: store.header_image ?? getGameHeaderImageUrl(appId) },
     "Capsule (URL)": { url: store.capsule_image ?? getGameCapsuleImageUrl(appId) },
   };
@@ -46,20 +48,6 @@ function storeProperties(store: AppDetails | undefined, appId: number): Record<s
     if (platforms.length > 0) props["Plateformes"] = { multi_select: platforms.map((name) => ({ name })) };
   }
 
-  const price = store.price_overview;
-  if (store.is_free) {
-    props["Prix (€)"] = { number: 0 };
-  } else if (price) {
-    props["Prix (€)"] = { number: price.final / 100 };
-    if (price.discount_percent > 0) {
-      props["Prix initial (€)"] = { number: price.initial / 100 };
-      props["Remise (%)"] = { number: price.discount_percent };
-    } else {
-      // The sale ended: clear what the previous sync wrote
-      props["Prix initial (€)"] = { number: null };
-      props["Remise (%)"] = { number: null };
-    }
-  }
   if (store.metacritic?.score) props["Metacritic"] = { number: store.metacritic.score };
   if (store.recommendations?.total) props["Recommandations"] = { number: store.recommendations.total };
   if (store.achievements?.total) props["Total succès"] = { number: store.achievements.total };
@@ -74,6 +62,7 @@ export async function syncWishlist(
   dbId: string,
   wishlist: WishlistItem[],
   storeDetailsMap: Map<number, AppDetails>,
+  extras: StoreExtras,
   onProgress: (msg: string) => void
 ): Promise<number> {
   const synced = await upsertPages({
@@ -96,6 +85,7 @@ export async function syncWishlist(
           Priorité: { number: item.priority },
           ...(added ? { "Date d'ajout": { date: { start: added } } } : {}),
           ...storeProperties(store, item.appid),
+          ...storeItemProperties(extras.items.get(item.appid), extras),
         },
         cover: store?.header_image ?? getGameHeroImageUrl(item.appid),
         icon: getGameHeaderImageUrl(item.appid),

@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.1.0] - 2026-12-01
+
+Version consacrée aux données de jeux.
+
+### Ajouté
+
+- Colonne « Tags » (bibliothèque et liste de souhaits) : les tags Steam de chaque jeu, du plus populaire au moins populaire, en 0, 5, 10 ou 20 par jeu. Ils viennent de `IStoreService/GetTagList` et de `IStoreBrowseService/GetItems` : aucune connexion Steam ni mot de passe.
+- Colonnes d'avis : « Avis (total) », « Avis positifs (%) » et « Évaluation » (libellé Steam, par exemple « Très positives »).
+- Colonne « Compatibilité Deck » (Vérifié, Jouable, Non pris en charge, Inconnu). Ne pas la confondre avec « Steam Deck (h) », qui est un temps de jeu.
+- Colonnes de prix « Prix initial », « Remise (%) » et « Tarification » (Gratuit, Payant, En promotion) dans la bibliothèque ; « Tarification » est aussi dans la liste de souhaits.
+- Langue et pays des données Store réglables dans « Configurer » (16 langues, 21 pays). La langue règle noms, descriptions et tags ; le pays règle les prix, en devise locale.
+- Nombre de tags par jeu réglable dans « Configurer ».
+
+### Modifié
+
+- Colonnes « Prix (€) » et « Prix initial (€) » renommées « Prix » et « Prix initial », dans la bibliothèque, la liste de souhaits et les tableaux DLC. Le renommage se fait dans Notion même, valeurs conservées. Le format de devise de la colonne suit le pays choisi.
+- Liste de souhaits : « Prix initial » et « Remise (%) » sont toujours écrits (le prix avant promotion vaut le prix payé hors promotion), au lieu d'être vidés.
+- Le cache des données Store est séparé par langue et par pays : changer de langue ne mélange plus les textes ni les prix. Les caches existants sont ignorés une fois.
+- Les images de la bibliothèque réutilisent les données Store déjà chargées, sans requête supplémentaire par jeu.
+
+### Non réalisé
+
+- Nombre exact d'avis positifs et négatifs : `store.steampowered.com/appreviews` répond par une redirection vers la page d'accueil du Store (vérifié le 2026-12-01). Seuls le total, le pourcentage et le libellé de Steam sont fournis.
+
+### Mise à jour depuis 1.0
+
+- Les nouvelles colonnes sont ajoutées aux bases existantes à la première synchronisation, et les colonnes de prix sont renommées automatiquement.
+- Les langues et pays proposés se limitent aux pays dont Steam facture dans la monnaie du pays. La devise affichée par Notion n'a pas été vérifiée sur un vrai espace Notion.
+
 ## [1.0.1] - 2026-12-01
 
 Version de correctifs, sans nouvelle section de synchronisation.
