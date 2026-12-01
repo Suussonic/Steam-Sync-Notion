@@ -10,7 +10,7 @@
 
 import type { Client } from "@notionhq/client";
 import type { BlockObjectRequest, PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
-import { runCommand, type CommandResult } from "@/lib/steam/commands";
+import { runCommand, type CommandContext, type CommandResult } from "@/lib/steam/commands";
 import { batchProcess, fetchAllDatabasePages, notionRetry } from "@/lib/notion/client";
 import { buildItemBlocks, insertBlocks } from "@/lib/notion/commands/blocks";
 import { syncLog } from "@/lib/infra/logger";
@@ -180,7 +180,7 @@ export async function seedExampleCommands(notion: Client, dbId: string): Promise
 export async function executeCommandPage(
   notion: Client,
   page: PageObjectResponse,
-  ctx: { steamId?: string }
+  ctx: CommandContext
 ): Promise<CommandResult> {
   const line = plainText(page, "Commande");
   const result = await runCommand(line, ctx);
@@ -198,7 +198,7 @@ export interface RunCommandsResult {
 export async function runNotionCommands(
   notion: Client,
   dbId: string,
-  ctx: { steamId?: string },
+  ctx: CommandContext,
   onProgress?: (msg: string) => void
 ): Promise<RunCommandsResult> {
   const pages = await fetchAllDatabasePages(notion, dbId);

@@ -35,8 +35,11 @@ import {
   type AppDetails,
 } from "@/lib/steam/api";
 import { deckCompatibilityLabel, getStoreItem, searchStoreGames, type StoreItem } from "@/lib/steam/store";
+import { getTagNames } from "@/lib/steam/tags";
 import { resolveGameImage, type ImageKind } from "@/lib/steam/images";
 import { SteamQuotaError } from "@/lib/steam/quota";
+import { DEFAULT_STORE_LOCALE, STORE_COUNTRIES, STORE_LANGUAGES, type StoreLocale } from "@/lib/config/store-locale";
+import { daysUntil, parseSteamDate } from "@/lib/notion/sync/format";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -90,6 +93,8 @@ export interface CommandResult {
 export interface CommandContext {
   /** SteamID64 of the logged-in user — used by `me`, `playtime`, and personal achievements. */
   steamId?: string;
+  /** Language and country of the Steam data, from the user's settings. `lang:` and `country:` in a command override it. */
+  locale?: StoreLocale;
 }
 
 // ─── Command catalogue ────────────────────────────────────────────────────────
@@ -114,13 +119,15 @@ export const COMMANDS: readonly CommandDefinition[] = [
   { name: "players", aliases: ["joueurs", "ccu", "online"], group: "game", description: "Joueurs connectés en ce moment", example: "gameid:730 players" },
   { name: "developer", aliases: ["dev", "developpeur"], group: "game", description: "Studio de développement", example: "gamename:hades developer" },
   { name: "publisher", aliases: ["editeur"], group: "game", description: "Éditeur du jeu", example: "gamename:hades publisher" },
-  { name: "release", aliases: ["date", "sortie"], group: "game", description: "Date de sortie", example: "gamename:hades release" },
-  { name: "reviews", aliases: ["avis", "rating", "note"], group: "game", description: "Évaluations des joueurs", example: "gameid:1091500 reviews" },
+  { name: "release", aliases: ["date", "sortie"], group: "game", description: "Date de sortie, avec le compte à rebours d'un jeu à venir", example: "gamename:hades release" },
+  { name: "reviews", aliases: ["avis", "rating", "note"], group: "game", description: "Évaluations des joueurs — reviews:total, reviews:percent ou reviews:label pour une seule valeur", example: "gameid:1091500 reviews:total" },
   { name: "metacritic", aliases: ["meta"], group: "game", description: "Score Metacritic", example: "gamename:\"elden ring\" metacritic" },
   { name: "platforms", aliases: ["plateformes", "os"], group: "game", description: "Plateformes supportées", example: "gameid:730 platforms" },
   { name: "genres", aliases: ["genre"], group: "game", description: "Genres du jeu", example: "gamename:hades genres" },
   { name: "features", aliases: ["categories", "categorie"], group: "game", description: "Fonctionnalités Steam (multijoueur, manette…)", example: "gamename:portal features" },
-  { name: "deck", aliases: ["steamdeck"], group: "game", description: "Compatibilité Steam Deck", example: "gamename:hades deck" },
+  { name: "deck", aliases: ["steamdeck"], group: "game", description: "Compatibilité Steam Deck et ce qu'elle signifie", example: "gamename:hades deck" },
+  { name: "tags", aliases: ["tag", "etiquettes"], group: "game", description: "Tags Steam du jeu, du plus populaire au moins populaire", example: "gamename:hades tags" },
+  { name: "discount", aliases: ["promo", "promotion", "remise", "solde"], group: "game", description: "Promotion en cours : remise, prix avant et après, fin de l'offre", example: "gamename:cyberpunk discount" },
   { name: "dlc", aliases: [], group: "game", description: "Nombre de DLC et liens", example: "gamename:cyberpunk dlc" },
   { name: "achievements", aliases: ["succes", "trophees"], group: "game", description: "Tous les succès : image, nom, description, taux d'obtention, catégorie (rareté) — et ta progression", example: "gameid:1091500 achievements" },
   { name: "cards", aliases: ["cartes"], group: "game", description: "Toutes les cartes à échanger (normales + foil) avec image et cote du Marché", example: "gamename:hades cards" },
@@ -173,12 +180,46 @@ export interface ParsedCommand {
   action: CommandDefinition;
   /** Numeric argument, e.g. the N of `screenshot:N` / `screenshots N`. */
   count?: number;
+  /** Variant of the action, e.g. "total" in `reviews:total` (see ACTION_OPTIONS). */
+  option?: string;
+  /** Language and/or country given in the command (`lang:english`, `country:US`). */
+  locale?: Partial<StoreLocale>;
 }
 
 const TARGET_KEYS: Record<string, "app" | "name" | "user"> = {
   gameid: "app", appid: "app", id: "app",
   gamename: "name", game: "name", name: "name", jeu: "name", nom: "name",
   steamid: "user", user: "user", profile: "user", profil: "user",
+};
+
+const LOCALE_KEYS: Record<string, keyof StoreLocale> = {
+  lang: "language", langue: "language", language: "language",
+  country: "country", pays: "country",
+};
+
+/** Two-letter language codes, accepted next to the Steam language names. */
+const LANGUAGE_CODES: Record<string, string> = {
+  fr: "french", en: "english", de: "german", es: "spanish", it: "italian", pt: "portuguese", br: "brazilian",
+  nl: "dutch", pl: "polish", ru: "russian", tr: "turkish", ja: "japanese", ko: "koreana", zh: "schinese",
+};
+
+function resolveLocaleValue(field: keyof StoreLocale, value: string): string | undefined {
+  if (field === "country") {
+    const country = value.toUpperCase();
+    return STORE_COUNTRIES.some((c) => c.value === country) ? country : undefined;
+  }
+  const language = LANGUAGE_CODES[value.toLowerCase()] ?? value.toLowerCase();
+  return STORE_LANGUAGES.some((l) => l.value === language) ? language : undefined;
+}
+
+/** Variants an action accepts (`reviews:total` or `reviews total`), by the word the user may type. */
+const ACTION_OPTIONS: Record<string, Record<string, string>> = {
+  reviews: {
+    total: "total", count: "total", nombre: "total",
+    percent: "percent", pourcent: "percent", pourcentage: "percent", "%": "percent",
+    label: "label", libelle: "label", sentiment: "label",
+    positive: "positive", positifs: "positive", negative: "negative", negatifs: "negative",
+  },
 };
 
 function tokenize(input: string): string[] {
@@ -202,6 +243,8 @@ export function parseCommand(input: string): ParsedCommand | { error: string } {
   let target: CommandTarget | undefined;
   let action: CommandDefinition | undefined;
   let count: number | undefined;
+  let rawOption: string | undefined;
+  let locale: Partial<StoreLocale> | undefined;
   const nameParts: string[] = [];
   let collectingName = false;
 
@@ -209,6 +252,22 @@ export function parseCommand(input: string): ParsedCommand | { error: string } {
     const colon = token.indexOf(":");
     const key = colon > 0 ? token.slice(0, colon).toLowerCase() : "";
     const value = colon > 0 ? token.slice(colon + 1) : "";
+
+    const localeField = key ? LOCALE_KEYS[key] : undefined;
+    if (localeField) {
+      const resolved = resolveLocaleValue(localeField, value);
+      if (!resolved) {
+        return {
+          error:
+            localeField === "language"
+              ? `Langue inconnue : "${value}". Exemples : lang:english, lang:fr, lang:german.`
+              : `Pays inconnu : "${value}". Exemples : country:US, country:fr, country:GB.`,
+        };
+      }
+      locale = { ...locale, [localeField]: resolved };
+      collectingName = false;
+      continue;
+    }
 
     if (key && TARGET_KEYS[key]) {
       collectingName = false;
@@ -229,10 +288,11 @@ export function parseCommand(input: string): ParsedCommand | { error: string } {
 
     const lower = token.toLowerCase();
     if (key && actionOf(key)) {
-      // action:argument — e.g. screenshot:3
+      // action:argument — e.g. screenshot:3 or reviews:total
       action = actionOf(key);
       const n = Number(value);
       if (Number.isInteger(n) && n > 0) count = n;
+      else if (value) rawOption = value.toLowerCase();
       collectingName = false;
       continue;
     }
@@ -250,6 +310,11 @@ export function parseCommand(input: string): ParsedCommand | { error: string } {
       else if (!target && !collectingName) target = { type: "app", appId: Number(token) };
       continue;
     }
+    // A word after an action that has variants is that variant ("reviews total"), not part of the name
+    if (action && ACTION_OPTIONS[action.name]?.[lower] && !collectingName) {
+      rawOption = lower;
+      continue;
+    }
     // Any other bare word belongs to the game name ("gamename:half life 2" or "cyberpunk header")
     nameParts.push(token);
     collectingName = true;
@@ -264,7 +329,17 @@ export function parseCommand(input: string): ParsedCommand | { error: string } {
   if (!target && action.group !== "meta") {
     return { error: "Indique un jeu : gameid:<id> ou gamename:<nom> (ou « me » pour ton profil)." };
   }
-  return { target, action, count };
+
+  let option: string | undefined;
+  if (rawOption) {
+    const variants = ACTION_OPTIONS[action.name];
+    option = variants?.[rawOption];
+    if (!option) {
+      const known = variants ? [...new Set(Object.values(variants))].join(", ") : "";
+      return { error: variants ? `Variante inconnue « ${rawOption} » pour ${action.name} (${known}).` : `« ${action.name} » n'a pas de variantes.` };
+    }
+  }
+  return { target, action, count, option, locale };
 }
 
 // ─── Execution ────────────────────────────────────────────────────────────────
@@ -299,10 +374,10 @@ function fail(command: string, message: string, title = "Erreur"): CommandResult
   return { ok: false, command, kind: "error", title, error: message };
 }
 
-async function resolveAppId(target: CommandTarget): Promise<number> {
+async function resolveAppId(target: CommandTarget, locale: StoreLocale): Promise<number> {
   if (target.type === "app") return target.appId;
   if (target.type !== "name") throw new CommandError("Cette commande demande un jeu.");
-  const hits = await searchStoreGames(target.name, 1);
+  const hits = await searchStoreGames(target.name, 1, locale);
   if (hits.length === 0) throw new CommandError(`Aucun jeu trouvé pour « ${target.name} ».`);
   return hits[0].appid;
 }
@@ -311,6 +386,22 @@ function reviewsOf(item: StoreItem | null): string | undefined {
   if (!item?.reviews) return undefined;
   const { label, percentPositive, count } = item.reviews;
   return `${label} — ${percentPositive}% positives (${count.toLocaleString("fr-FR")} avis)`;
+}
+
+const DECK_MEANING: Record<number, string> = {
+  3: "entièrement fonctionnel sur le Steam Deck",
+  2: "jouable, avec quelques réglages ou limitations",
+  1: "non pris en charge par le Steam Deck",
+  0: "pas encore évalué par Valve",
+};
+
+const longDate = (iso: string) =>
+  new Date(`${iso}T00:00:00Z`).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+
+/** "aujourd'hui", "demain" or "dans 12 jours". */
+export function countdownLabel(days: number): string {
+  if (days <= 0) return "aujourd'hui";
+  return days === 1 ? "demain" : `dans ${days} jours`;
 }
 
 function priceOf(item: StoreItem | null, details: AppDetails | null): string {
@@ -334,18 +425,23 @@ function platformsOf(item: StoreItem | null, details: AppDetails | null): string
   return list.length > 0 ? (list as string[]).join(", ") : "Inconnu";
 }
 
-function releaseOf(item: StoreItem | null, details: AppDetails | null): string {
-  if (details?.release_date) {
-    return details.release_date.coming_soon
-      ? `Bientôt — ${details.release_date.date || "date inconnue"}`
-      : details.release_date.date;
+/** Release date in words; a game that is not out yet also gets its countdown. */
+export function releaseOf(item: StoreItem | null, details: AppDetails | null, today: Date = new Date()): string {
+  const release = details?.release_date;
+  const iso = release
+    ? parseSteamDate(release.date)
+    : item?.releaseTimestamp
+      ? new Date(item.releaseTimestamp * 1000).toISOString().split("T")[0]
+      : null;
+  const comingSoon = release ? release.coming_soon : (item?.releaseTimestamp ?? 0) * 1000 > today.getTime();
+
+  if (!iso) {
+    if (!release) return "Date inconnue";
+    return comingSoon ? `Bientôt — ${release.date || "date inconnue"}` : release.date || "Date inconnue";
   }
-  if (item?.releaseTimestamp) {
-    return new Date(item.releaseTimestamp * 1000).toLocaleDateString("fr-FR", {
-      day: "numeric", month: "long", year: "numeric",
-    });
-  }
-  return "Date inconnue";
+  if (!comingSoon) return longDate(iso);
+  const days = daysUntil(iso, today);
+  return days >= 0 ? `Bientôt — ${longDate(iso)} (${countdownLabel(days)})` : `Bientôt — ${longDate(iso)}`;
 }
 
 async function ownedGames(steamId: string) {
@@ -367,14 +463,15 @@ async function runGameCommand(
   command: string,
   ctx: CommandContext
 ): Promise<CommandResult> {
-  const appId = await resolveAppId(parsed.target!);
+  const locale: StoreLocale = { ...(ctx.locale ?? DEFAULT_STORE_LOCALE), ...parsed.locale };
+  const appId = await resolveAppId(parsed.target!, locale);
   const { action } = parsed;
   const base = { command, appId };
 
   // ── Images ──
   if (action.group === "image") {
     if (action.name === "screenshot" || action.name === "screenshots") {
-      const [item, details] = await Promise.all([getStoreItem(appId), getAppDetails(appId)]);
+      const [item, details] = await Promise.all([getStoreItem(appId, locale), getAppDetails(appId, locale)]);
       const shots = item?.screenshots.length
         ? item.screenshots
         : (details?.screenshots ?? []).map((s) => s.path_full);
@@ -390,7 +487,7 @@ async function runGameCommand(
     }
 
     const kind = IMAGE_ACTION_KIND[action.name];
-    const item = await getStoreItem(appId).catch(() => null);
+    const item = await getStoreItem(appId, locale).catch(() => null);
     const url = await resolveGameImage(appId, kind, { storeItem: item });
     if (!url) {
       return fail(command, item ? `Ce jeu n'a pas d'image « ${action.name} ».` : `Jeu introuvable (appid ${appId}).`);
@@ -400,8 +497,8 @@ async function runGameCommand(
 
   // ── Info ──
   const [item, details] = await Promise.all([
-    getStoreItem(appId).catch(() => null),
-    getAppDetails(appId).catch(() => null),
+    getStoreItem(appId, locale).catch(() => null),
+    getAppDetails(appId, locale).catch(() => null),
   ]);
   if (!item && !details) return fail(command, `Jeu introuvable (appid ${appId}).`);
   const name = details?.name ?? item?.name ?? `App ${appId}`;
@@ -433,8 +530,25 @@ async function runGameCommand(
     case "release":
       return text(releaseOf(item, details));
     case "reviews": {
-      const reviews = reviewsOf(item);
-      return reviews ? text(reviews, `${storeUrl}#app_reviews_hash`) : fail(command, "Pas encore d'évaluations.");
+      if (!item?.reviews) return fail(command, "Pas encore d'évaluations.");
+      const { count, percentPositive, label } = item.reviews;
+      const reviewsUrl = `${storeUrl}#app_reviews_hash`;
+      switch (parsed.option) {
+        case "total":
+          return text(String(count), reviewsUrl);
+        case "percent":
+          return text(`${percentPositive} %`, reviewsUrl);
+        case "label":
+          return text(label ? label.charAt(0).toUpperCase() + label.slice(1) : "Inconnu", reviewsUrl);
+        case "positive":
+        case "negative":
+          return fail(
+            command,
+            "Le nombre exact d'avis positifs et négatifs n'est plus fourni par Steam. Utilise reviews:total, reviews:percent ou reviews:label."
+          );
+        default:
+          return text(reviewsOf(item)!, reviewsUrl);
+      }
     }
     case "metacritic": {
       const meta = details?.metacritic;
@@ -450,8 +564,35 @@ async function runGameCommand(
       const cats = (details?.categories ?? []).map((c) => c.description);
       return cats.length ? text(cats.join(" · ")) : fail(command, "Fonctionnalités indisponibles pour ce jeu.");
     }
-    case "deck":
-      return text(deckCompatibilityLabel(item?.deckCategory));
+    case "deck": {
+      const category = item?.deckCategory ?? 0;
+      return text(`${deckCompatibilityLabel(category)} : ${DECK_MEANING[category] ?? DECK_MEANING[0]}`, storeUrl);
+    }
+    case "tags": {
+      if (!item?.tagIds.length) return fail(command, "Aucun tag disponible pour ce jeu.");
+      const names = await getTagNames(locale.language);
+      const tags = item.tagIds.map((id) => names.get(id)).filter((tag): tag is string => !!tag);
+      return tags.length > 0 ? text(tags.join(" · "), storeUrl) : fail(command, "Les noms des tags n'ont pas pu être chargés.");
+    }
+    case "discount": {
+      if (item?.isFree || details?.is_free) return text("Gratuit : pas de prix, donc pas de promotion.", storeUrl);
+      const price = details?.price_overview;
+      const percent = price?.discount_percent ?? item?.discountPct ?? 0;
+      if (percent <= 0) return text(`Pas de promotion en ce moment. Prix : ${priceOf(item, details)}`, storeUrl);
+
+      const now = price?.final_formatted ?? item?.priceFormatted ?? "Prix indisponible";
+      const before = price?.initial_formatted ?? item?.priceInitialFormatted ?? "Prix indisponible";
+      const fields: CommandField[] = [
+        { label: "Remise", value: `-${percent} %` },
+        { label: "Prix actuel", value: now },
+        { label: "Prix initial", value: before },
+      ];
+      if (item?.discountEndTimestamp) {
+        const end = new Date(item.discountEndTimestamp * 1000).toISOString().split("T")[0];
+        fields.push({ label: "Fin de la promotion", value: `${longDate(end)} (${countdownLabel(daysUntil(end))})` });
+      }
+      return { ...text(`-${percent} % : ${now} au lieu de ${before}`, storeUrl), fields };
+    }
     case "dlc": {
       const count = details?.dlc?.length ?? 0;
       return text(count > 0 ? `${count} DLC` : "Aucun DLC", `${storeUrl}#game_area_dlc_list`);
@@ -778,7 +919,7 @@ function helpResult(command: string): CommandResult {
     command,
     kind: "help",
     title: "Commandes Steam",
-    text: "Syntaxe : /steam gameid:<id> <commande> ou /steam gamename:<nom> <commande>. Pour ton profil : /steam me <commande>.",
+    text: "Syntaxe : /steam gameid:<id> <commande> ou /steam gamename:<nom> <commande>. Pour ton profil : /steam me <commande>. Ajoute lang:english ou country:US pour changer la langue ou le pays des données Steam (noms, prix, tags) le temps d'une commande.",
     fields,
   };
 }
@@ -788,7 +929,14 @@ export async function runCommand(input: string, ctx: CommandContext = {}): Promi
   const parsed = parseCommand(input);
   if ("error" in parsed) return fail(input.trim(), parsed.error);
 
-  const command = [formatTarget(parsed.target), parsed.action.name].filter(Boolean).join(" ");
+  const command = [
+    formatTarget(parsed.target),
+    parsed.option ? `${parsed.action.name}:${parsed.option}` : parsed.action.name,
+    parsed.locale?.language ? `lang:${parsed.locale.language}` : "",
+    parsed.locale?.country ? `country:${parsed.locale.country}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   try {
     if (parsed.action.group === "meta") return helpResult(command);
     if (parsed.action.group === "user" || parsed.target?.type === "user") {

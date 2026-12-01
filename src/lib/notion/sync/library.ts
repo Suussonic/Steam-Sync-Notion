@@ -49,6 +49,10 @@ export interface LibraryOptions {
   includeDlcDb: boolean;
   /** Create the inline achievements table. */
   achievementsInGamePages: boolean;
+  /** Time budget of a scheduled run (epoch milliseconds): games met after it are left for the next run. */
+  deadline?: number;
+  /** Called when a game was left for the next run because the deadline passed. */
+  onDeadline?: () => void;
 }
 
 /** What a previous sync recorded on a game page: version markers and ids of its inline tables. */
@@ -232,6 +236,11 @@ export async function syncGames(
   let synced = 0;
   let skipped = 0;
   await batchProcess(ownedGames, 5, 1200, async (game) => {
+    // Out of time: leave this game for the next run (nothing is written, so the batch does not wait)
+    if (opts.deadline !== undefined && Date.now() > opts.deadline) {
+      opts.onDeadline?.();
+      return false;
+    }
     const existing = existingByAppId.get(game.appid);
     const ach = ctx.achievements.get(game.appid);
     const store = ctx.storeDetails.get(game.appid);

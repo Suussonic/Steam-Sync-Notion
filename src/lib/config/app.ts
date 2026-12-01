@@ -12,8 +12,8 @@ export const APP_VERSION: string = pkg.version;
 /** Public base URL of this deployment (OpenID realm and return URL). */
 export const APP_URL = (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/+$/, "");
 
-/** Operator of this deployment, named in the privacy policy and the terms. */
-export const OPERATOR_NAME = process.env.NEXT_PUBLIC_OPERATOR_NAME?.trim() || "l'exploitant de ce service";
+/** Operator of this deployment, named in the privacy policy and the terms (empty: the pages use a generic wording). */
+export const OPERATOR_NAME = process.env.NEXT_PUBLIC_OPERATOR_NAME?.trim() || "";
 /** Contact address for privacy requests, also sent in the User-Agent of outbound requests. */
 export const CONTACT_EMAIL = process.env.NEXT_PUBLIC_CONTACT_EMAIL?.trim() || "";
 /** Country or region where the data of this deployment is hosted. */

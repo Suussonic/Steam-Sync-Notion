@@ -22,8 +22,9 @@
  */
 
 import type { SteamProfile } from "@/lib/auth/steam-openid";
-import { resolveSyncConfig, type NotionSyncConfig } from "@/lib/config/sync-config";
+import { resolveSyncConfig, storeLocaleOf, type NotionSyncConfig } from "@/lib/config/sync-config";
 import { priceNumberFormat } from "@/lib/config/store-locale";
+import { ensureReleaseViews } from "@/lib/notion/sync/views";
 import { closeSyncLog, initSyncLog, syncLog } from "@/lib/infra/logger";
 import type { CommunityItem } from "@/lib/steam/api";
 import { createNotionClient } from "@/lib/notion/client";
@@ -83,10 +84,17 @@ export interface SyncOptions {
   onProgress?: (message: string) => void;
   /** Per-user sync configuration; missing sections fall back to the defaults. */
   config?: NotionSyncConfig;
+  /**
+   * Time budget (epoch milliseconds) of a scheduled run. Once it has passed, no new game is
+   * written and the remaining sections are skipped: the result is `partial` and the next run resumes.
+   */
+  deadline?: number;
 }
 
 export interface SyncResult {
   success: boolean;
+  /** The time budget ran out before everything was written. */
+  partial?: boolean;
   pageId?: string;
   pageUrl?: string;
   libraryDbId?: string;
@@ -175,7 +183,17 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
       database(cfg.commands.enabled, existingCommandsDbId, COMMANDS_DB_TITLE, buildCommandsDbSchema()),
     ]);
 
+    // Release reminders: filtered views of the wishlist (Notion cannot set a reminder on a date)
+    if (cfg.wishlist.enabled && cfg.wishlist.releaseViews) await ensureReleaseViews(notion, wishlistDbId);
+
     // Phase 3: write each database
+    // A scheduled run has a time budget: when it is spent, what is left waits for the next run
+    let partial = false;
+    const outOfTime = () => {
+      if (options.deadline !== undefined && Date.now() > options.deadline) partial = true;
+      return partial;
+    };
+
     let gamesCount = 0;
     if (cfg.library.enabled) {
       report("Synchronisation de la bibliothèque...");
@@ -199,31 +217,35 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
           includeCommunityDb: cfg.library.communityInlineDatabase,
           includeDlcDb: cfg.library.includeDLC,
           achievementsInGamePages: cfg.achievements.enabled && cfg.achievements.inGamePages,
+          deadline: options.deadline,
+          onDeadline: () => {
+            partial = true;
+          },
         },
         report
       );
     }
 
     let achievementsCount = 0;
-    if (cfg.achievements.enabled) {
+    if (cfg.achievements.enabled && !outOfTime()) {
       report("Synchronisation des succès...");
       achievementsCount = await syncAchievements(notion, achievementsDbId, data.achievements, report);
     }
 
     let wishlistCount = 0;
-    if (cfg.wishlist.enabled && data.wishlist.length > 0) {
+    if (cfg.wishlist.enabled && data.wishlist.length > 0 && !outOfTime()) {
       report(`Synchronisation de la liste de souhaits (${data.wishlist.length} jeux)...`);
       wishlistCount = await syncWishlist(notion, wishlistDbId, data.wishlist, data.storeDetails, data.storeExtras, report);
     }
 
     let friendsCount = 0;
-    if (cfg.friends.enabled && data.friends.length > 0) {
+    if (cfg.friends.enabled && data.friends.length > 0 && !outOfTime()) {
       report(`Synchronisation des amis (${data.friends.length})...`);
       friendsCount = await syncFriends(notion, friendsDbId, data.friends, report);
     }
 
     let badgesCount = 0;
-    if (cfg.badges.enabled && data.playerBadges && data.playerBadges.badges.length > 0) {
+    if (cfg.badges.enabled && data.playerBadges && data.playerBadges.badges.length > 0 && !outOfTime()) {
       report(`Synchronisation des badges (${data.playerBadges.badges.length})...`);
       const gameNames = new Map(ownedGames.map((g): [number, string] => [g.appid, g.name]));
       const gameIcons = new Map(ownedGames.filter((g) => !!g.img_icon_url).map((g): [number, string] => [g.appid, g.img_icon_url]));
@@ -240,31 +262,31 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
     }
 
     let inventoryCount = 0;
-    if (cfg.inventory.enabled && data.inventoryItems.length > 0) {
+    if (cfg.inventory.enabled && data.inventoryItems.length > 0 && !outOfTime()) {
       report(`Synchronisation de l'inventaire (${data.inventoryItems.length} objets)...`);
       inventoryCount = await syncInventory(notion, inventoryDbId, data.inventoryItems, report);
     }
 
     let workshopCount = 0;
-    if (cfg.workshop.enabled && data.workshopItems.length > 0) {
+    if (cfg.workshop.enabled && data.workshopItems.length > 0 && !outOfTime()) {
       report(`Synchronisation du Workshop (${data.workshopItems.length} éléments)...`);
       workshopCount = await syncWorkshop(notion, workshopDbId, data.workshopItems, report);
     }
 
     let groupsCount = 0;
-    if (cfg.groups.enabled && data.groups.length > 0) {
+    if (cfg.groups.enabled && data.groups.length > 0 && !outOfTime()) {
       report(`Synchronisation des groupes Steam (${data.groups.length})...`);
       groupsCount = await syncGroups(notion, groupsDbId, data.groups, report);
     }
 
     let statsCount = 0;
-    if (cfg.stats.enabled && data.stats.length > 0) {
+    if (cfg.stats.enabled && data.stats.length > 0 && !outOfTime()) {
       report(`Synchronisation des statistiques (${data.stats.length} jeux)...`);
       statsCount = await syncStats(notion, statsDbId, data.stats, report);
     }
 
     let communityItemsCount = 0;
-    if (cfg.communityItems.enabled && data.community.size > 0) {
+    if (cfg.communityItems.enabled && data.community.size > 0 && !outOfTime()) {
       const totalItems = [...data.community.values()].reduce((sum, items) => sum + items.length, 0);
       report(`Synchronisation de ${totalItems} objets de communauté dans la base...`);
       communityItemsCount = await syncCommunityItems(
@@ -277,7 +299,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
     }
 
     let profilePageId = existingProfilePageId;
-    if (cfg.profile.enabled) {
+    if (cfg.profile.enabled && !outOfTime()) {
       report("Mise à jour du profil...");
       profilePageId = await findOrCreateProfilePage(notion, mainPage.id, existingProfilePageId);
       await updateProfilePage(notion, profilePageId, {
@@ -295,17 +317,18 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
     }
 
     let commandsCount = 0;
-    if (cfg.commands.enabled && commandsDbId) {
+    if (cfg.commands.enabled && commandsDbId && !outOfTime()) {
       if (!existingCommandsDbId) {
         report("Création de la base « Commandes Steam » avec des exemples...");
         await seedExampleCommands(notion, commandsDbId);
       }
-      const { executed } = await runNotionCommands(notion, commandsDbId, { steamId }, report);
+      const { executed } = await runNotionCommands(notion, commandsDbId, { steamId, locale: storeLocaleOf(cfg) }, report);
       commandsCount = executed;
     }
 
     report(
-      `Terminé : ${gamesCount} jeux · ${achievementsCount} succès · ${wishlistCount} souhaits · ${friendsCount} amis · ` +
+      `${partial ? "Arrêt anticipé (temps imparti épuisé), la suite reprendra à la prochaine exécution : " : "Terminé : "}` +
+        `${gamesCount} jeux · ${achievementsCount} succès · ${wishlistCount} souhaits · ${friendsCount} amis · ` +
         `${badgesCount} badges · ${inventoryCount} objets · ${workshopCount} workshop · ${groupsCount} groupes · ` +
         `${statsCount} stats · ${communityItemsCount} objets communauté · ${commandsCount} commandes`
     );
@@ -313,6 +336,7 @@ export async function syncSteamToNotion(options: SyncOptions): Promise<SyncResul
     closeSyncLog();
     return {
       success: true,
+      partial,
       pageId: mainPage.id,
       pageUrl: mainPage.url,
       libraryDbId,

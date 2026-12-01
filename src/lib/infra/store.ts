@@ -20,7 +20,7 @@ interface KeyValueStore {
   incrBy?(key: string, amount: number, ttlSeconds: number): Promise<number>;
 }
 
-// ─── Upstash Redis (REST) ───────────────────────────────────────────────
+// ─── Upstash Redis (REST) ─────────────────────────────────────────────────────
 
 function restStore(url: string, token: string): KeyValueStore {
   async function command<T>(...args: string[]): Promise<T> {

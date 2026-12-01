@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # package.json requires Node 24 or later; 26 is the current LTS
+        node: [24, 26]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+      - name: Build
+        run: npm run build
+        env:
+          # The build does not call Steam or Notion; these only have to be set
+          SESSION_SECRET: ci-only-secret-with-at-least-32-characters
+          STEAM_API_KEY: ci-only
+          NEXT_TELEMETRY_DISABLED: "1"
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Builds the self-hosting image (Dockerfile) and checks that it starts and answers its health probe
+      - name: Build the image
+        run: docker build -t steam-sync-notion:ci .
+
+      - name: Start the container
+        run: |
+          docker run -d --name app -p 3000:3000 \
+            -e STEAM_API_KEY=ci-only \
+            -e SESSION_SECRET=ci-only-secret-with-at-least-32-characters \
+            -e NOTION_CLIENT_ID=ci -e NOTION_CLIENT_SECRET=ci \
+            -e NOTION_REDIRECT_URI=http://localhost:3000/api/auth/notion/callback \
+            steam-sync-notion:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:3000/api/health && exit 0
+            sleep 2
+          done
+          docker logs app
+          exit 1
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      # Informational: advisories in transitive dependencies must not block unrelated changes
+      - name: npm audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
+        continue-on-error: true

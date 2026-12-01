@@ -6,8 +6,9 @@
  * The Notion token is encrypted at rest with a key derived from SESSION_SECRET.
  */
 
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "crypto";
+import { decrypt, encrypt } from "@/lib/infra/secrets";
 import { getStore } from "@/lib/infra/store";
+import type { StoreLocale } from "@/lib/config/store-locale";
 
 export interface WorkspaceLink {
   workspaceId: string;
@@ -15,24 +16,11 @@ export interface WorkspaceLink {
   steamId: string;
   /** Data source id of the "Commandes Steam" database (empty until the first sync). */
   commandsDbId: string;
+  /** Language and country the user chose for Steam data, used by commands that carry no `lang:`. */
+  locale?: StoreLocale;
 }
 
-const key = () => createHash("sha256").update(process.env.SESSION_SECRET ?? "").digest();
 const storeKey = (workspaceId: string) => `workspace-link:${workspaceId}`;
-
-function encrypt(plain: string): string {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key(), iv);
-  const data = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
-  return [iv, cipher.getAuthTag(), data].map((b) => b.toString("base64")).join(".");
-}
-
-function decrypt(payload: string): string {
-  const [iv, tag, data] = payload.split(".").map((p) => Buffer.from(p, "base64"));
-  const decipher = createDecipheriv("aes-256-gcm", key(), iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
-}
 
 export async function saveWorkspaceLink(link: WorkspaceLink): Promise<void> {
   await getStore().set(
@@ -54,4 +42,10 @@ export async function getWorkspaceLink(workspaceId: string): Promise<WorkspaceLi
 
 export async function deleteWorkspaceLink(workspaceId: string): Promise<void> {
   await getStore().del(storeKey(workspaceId));
+}
+
+/** Records a new language/country on the link of a workspace (does nothing when it has no link). */
+export async function updateWorkspaceLocale(workspaceId: string, locale: StoreLocale): Promise<void> {
+  const link = await getWorkspaceLink(workspaceId);
+  if (link) await saveWorkspaceLink({ ...link, locale });
 }

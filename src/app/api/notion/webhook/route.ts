@@ -1,8 +1,6 @@
 import { type NextRequest, NextResponse, after } from "next/server";
 import { handleWebhookEvent, verifySignature, type NotionWebhookEvent } from "@/lib/notion/webhook/handler";
 
-export const maxDuration = 60;
-
 // ─── POST /api/notion/webhook — receives Notion webhook events ───────────────
 //
 // 1. Subscription verification: Notion posts `{ verification_token }` once. We print it in the

@@ -1,7 +1,7 @@
 // ─── Notion Sync Configuration ───────────────────────────────────────────────
 // Per-user configuration for which sections to sync and how.
 
-import { DEFAULT_STORE_LOCALE, STORE_COUNTRIES, STORE_LANGUAGES } from "@/lib/config/store-locale";
+import { DEFAULT_STORE_LOCALE, STORE_COUNTRIES, STORE_LANGUAGES, type StoreLocale } from "@/lib/config/store-locale";
 
 export type CoverImageType = "header" | "capsule" | "hero" | "icon";
 export type AchievementsMode = "recent" | "all";
@@ -38,6 +38,8 @@ export interface ProfileConfig {
 
 export interface WishlistConfig {
   enabled: boolean;
+  /** Create the "Sorties à venir" and "Sorties dans les 30 jours" views (release reminders). */
+  releaseViews: boolean;
 }
 
 export interface FriendsConfig {
@@ -111,7 +113,7 @@ export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
   library:        { enabled: true,  coverImageType: "header", includeDLC: true, includeCommunityItems: true, communityInlineDatabase: false },
   achievements:   { enabled: true,  mode: "recent", inGamePages: true },
   profile:        { enabled: true },
-  wishlist:       { enabled: true },
+  wishlist:       { enabled: true, releaseViews: true },
   friends:        { enabled: true },
   badges:         { enabled: true },
   inventory:      { enabled: false },
@@ -122,6 +124,11 @@ export const DEFAULT_NOTION_SYNC_CONFIG: NotionSyncConfig = {
   commands:       { enabled: true },
   store:          { language: DEFAULT_STORE_LOCALE.language, country: DEFAULT_STORE_LOCALE.country, maxTags: 10 },
 };
+
+/** Language and country of the Steam data, as a user's settings choose them. */
+export function storeLocaleOf(config: NotionSyncConfig): StoreLocale {
+  return { language: config.store.language, country: config.store.country };
+}
 
 /** Fills every missing section and option of a (possibly partial or older) stored configuration. */
 export function resolveSyncConfig(config?: Partial<NotionSyncConfig> | null): NotionSyncConfig {

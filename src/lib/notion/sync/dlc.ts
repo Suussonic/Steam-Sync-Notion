@@ -165,7 +165,7 @@ function buildDlcDbSchema(priceFormat: string) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function buildDlcPageProperties(dlc: DlcItem): Record<string, any> {
+export function buildDlcPageProperties(dlc: DlcItem): Record<string, any> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const props: Record<string, any> = {
     Nom: { title: [{ text: { content: dlc.name.slice(0, 2000) } }] },

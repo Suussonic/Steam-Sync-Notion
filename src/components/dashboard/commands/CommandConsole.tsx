@@ -4,6 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { CheckIcon, CopyIcon, ExternalIcon } from "@/components/ui/Icons";
 import { stripPrefix, type ApiResult, type RunRequest } from "@/components/dashboard/commands/types";
+import { useI18n } from "@/lib/i18n/client";
+import { rich } from "@/lib/i18n/rich";
+
+/** Marks the answer shown when the server cannot be reached; the text is picked at render time, in the current language. */
+const UNREACHABLE = "unreachable";
 
 const QUICK_EXAMPLES = [
   "gamename:cyberpunk header",
@@ -14,6 +19,7 @@ const QUICK_EXAMPLES = [
 ];
 
 export default function CommandConsole({ request }: { request: RunRequest | null }) {
+  const { t } = useI18n();
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ApiResult | null>(null);
@@ -35,7 +41,7 @@ export default function CommandConsole({ request }: { request: RunRequest | null
       if (id === latest.current) setResult(json);
     } catch {
       if (id === latest.current) {
-        setResult({ ok: false, command: line, kind: "error", title: "Erreur", error: "Impossible de joindre le serveur." });
+        setResult({ ok: false, command: line, kind: "error", title: "", error: UNREACHABLE });
       }
     } finally {
       if (id === latest.current) setRunning(false);
@@ -75,7 +81,7 @@ export default function CommandConsole({ request }: { request: RunRequest | null
           <span className="font-mono text-sm text-accent-strong" aria-hidden="true">
             /steam
           </span>
-          <span className="sr-only">Commande Steam</span>
+          <span className="sr-only">{t("console.input")}</span>
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -86,11 +92,11 @@ export default function CommandConsole({ request }: { request: RunRequest | null
           />
         </label>
         <Button type="submit" variant="primary" loading={running} disabled={!stripPrefix(input)}>
-          Exécuter
+          {t("console.run")}
         </Button>
       </form>
 
-      <ul className="flex flex-wrap gap-1.5" aria-label="Exemples">
+      <ul className="flex flex-wrap gap-1.5" aria-label={t("console.examples")}>
         {QUICK_EXAMPLES.map((example) => (
           <li key={example}>
             <button
@@ -125,7 +131,7 @@ export default function CommandConsole({ request }: { request: RunRequest | null
           )}
 
           <div className="space-y-3 p-4 text-sm">
-            <p className={`font-semibold ${result.ok ? "text-ink" : "text-danger"}`}>{result.ok ? result.title : result.error}</p>
+            <p className={`font-semibold ${result.ok ? "text-ink" : "text-danger"}`}>{result.ok ? result.title : result.error === UNREACHABLE ? t("console.unreachable") : result.error}</p>
             {result.ok && result.text && <p className="whitespace-pre-line text-muted">{result.text}</p>}
 
             {result.ok && result.fields && result.fields.length > 0 && (
@@ -169,21 +175,21 @@ export default function CommandConsole({ request }: { request: RunRequest | null
               <div className="flex flex-wrap gap-2 pt-1">
                 {isImage ? (
                   <Button size="sm" icon={copied === "image" ? <CheckIcon /> : <CopyIcon />} onClick={() => copy("image", apiUrl())}>
-                    {copied === "image" ? "Copié" : "Copier l'URL de l'image"}
+                    {copied === "image" ? t("common.copied") : t("console.copyImage")}
                   </Button>
                 ) : (
                   <Button size="sm" icon={copied === "card" ? <CheckIcon /> : <CopyIcon />} onClick={() => copy("card", apiUrl("&format=card"))}>
-                    {copied === "card" ? "Copié" : "Copier l'URL de la carte"}
+                    {copied === "card" ? t("common.copied") : t("console.copyCard")}
                   </Button>
                 )}
                 {result.text && (
                   <Button size="sm" icon={copied === "text" ? <CheckIcon /> : <CopyIcon />} onClick={() => copy("text", result.text ?? "")}>
-                    {copied === "text" ? "Copié" : "Copier le texte"}
+                    {copied === "text" ? t("common.copied") : t("console.copyText")}
                   </Button>
                 )}
                 {result.url && (
                   <ButtonLink href={result.url} target="_blank" size="sm" icon={<ExternalIcon />}>
-                    Ouvrir sur Steam
+                    {t("console.openSteam")}
                   </ButtonLink>
                 )}
               </div>
@@ -193,10 +199,7 @@ export default function CommandConsole({ request }: { request: RunRequest | null
       )}
 
       <p className="text-xs leading-relaxed text-faint">
-        Pour les images de jeux, colle l&apos;URL copiée dans un bloc <b className="font-medium text-muted">/image</b> ou{" "}
-        <b className="font-medium text-muted">/embed</b> de Notion (l&apos;application doit être publique, pas en{" "}
-        <code className="text-muted">localhost</code>). Les commandes personnelles (<code className="text-muted">me ...</code>)
-        lisent uniquement le compte Steam connecté.
+        {rich(t("console.hint"), { boldClassName: "font-medium text-muted", codeClassName: "text-muted" })}
       </p>
     </div>
   );

@@ -68,16 +68,35 @@ export function parseSteamDate(dateStr: string): string | null {
   return calendarDate(year, month, day ?? 1);
 }
 
+/** Whole days from `today` (UTC calendar day) to an ISO date; negative once the date has passed. */
+export function daysUntil(isoDate: string, today: Date = new Date()): number {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  return Math.round((Date.UTC(year, month - 1, day) - todayUtc) / 86_400_000);
+}
+
 /**
  * Release columns of a game row. A released game fills "Date de sortie" and clears "Sortie prévue";
- * a game that is not out yet only fills "Sortie prévue", so the two are never mixed up.
+ * a game that is not out yet fills "Sortie prévue" and "Jours avant sortie" (the countdown, refreshed
+ * by every synchronisation), so the two are never mixed up.
  */
 export function releaseDateProperties(
-  release: { coming_soon: boolean; date: string } | undefined
-): Record<string, { date: { start: string } | null }> {
+  release: { coming_soon: boolean; date: string } | undefined,
+  today: Date = new Date()
+): Record<string, { date: { start: string } | null } | { number: number | null }> {
   const parsed = release ? parseSteamDate(release.date) : null;
   if (!release || !parsed) return {};
-  return release.coming_soon
-    ? { "Sortie prévue": { date: { start: parsed } } }
-    : { "Date de sortie": { date: { start: parsed } }, "Sortie prévue": { date: null } };
+  if (!release.coming_soon) {
+    return {
+      "Date de sortie": { date: { start: parsed } },
+      "Sortie prévue": { date: null },
+      "Jours avant sortie": { number: null },
+    };
+  }
+  // A date already behind us on a game still "coming soon" is a delay Steam has not updated: no countdown
+  const days = daysUntil(parsed, today);
+  return {
+    "Sortie prévue": { date: { start: parsed } },
+    "Jours avant sortie": { number: days >= 0 ? days : null },
+  };
 }

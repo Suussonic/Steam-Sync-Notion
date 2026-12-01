@@ -1,33 +1,27 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { getSession, type SessionData } from "@/lib/auth/session";
+import { getSession } from "@/lib/auth/session";
 import { syncSteamToNotion } from "@/lib/notion/sync";
 import { resolveSyncConfig } from "@/lib/config/sync-config";
+import { SYNC_ID_FIELDS, idsFromSession, optionsFromIds } from "@/lib/notion/schedule/sync-ids";
+import { refreshScheduledSync } from "@/lib/notion/schedule/store";
+import { finishSync, tryStartSync } from "@/lib/notion/sync/running";
 import { getWorkspaceLink, saveWorkspaceLink } from "@/lib/notion/webhook/workspaces";
-
-/**
- * Allow up to 5 minutes: syncing a large Steam library takes time.
- */
-export const maxDuration = 300;
-
-/** SteamIDs with a synchronisation in progress: a second run would only fight the first one. */
-const runningSyncs = new Set<string>();
+import { getT } from "@/lib/i18n/server";
 
 // ─── POST /api/sync — streams sync progress via Server-Sent Events ────────────
 
 export async function POST() {
   const session = await getSession();
+  const { t } = await getT();
 
   if (!session.isLoggedIn || !session.steamId || !session.notionToken) {
-    return NextResponse.json(
-      { error: "Non authentifié. Connecte-toi avec Steam et Notion d'abord." },
-      { status: 401 }
-    );
+    return NextResponse.json({ error: t("api.unauthenticatedConnect") }, { status: 401 });
   }
   const { steamId, notionToken } = session;
-  if (runningSyncs.has(steamId)) {
-    return NextResponse.json({ error: "Une synchronisation est déjà en cours." }, { status: 409 });
+  // A second run (interactive or scheduled) would only fight the first one
+  if (!tryStartSync(steamId)) {
+    return NextResponse.json({ error: t("api.syncRunning") }, { status: 409 });
   }
-  runningSyncs.add(steamId);
 
   const encoder = new TextEncoder();
 
@@ -46,29 +40,17 @@ export async function POST() {
           notionToken,
           steamId,
           steamProfile: session.profile!,
-          existingPageId: session.notionSyncPageId,
-          existingLibraryDbId: session.notionLibraryDbId,
-          existingAchievementsDbId: session.notionAchievementsDbId,
-          existingProfilePageId: session.notionProfilePageId,
-          existingWishlistDbId: session.notionWishlistDbId,
-          existingFriendsDbId: session.notionFriendsDbId,
-          existingBadgesDbId: session.notionBadgesDbId,
-          existingInventoryDbId: session.notionInventoryDbId,
-          existingWorkshopDbId: session.notionWorkshopDbId,
-          existingGroupsDbId: session.notionGroupsDbId,
-          existingStatsDbId: session.notionStatsDbId,
-          existingCommunityItemsDbId: session.notionCommunityItemsDbId,
-          existingCommandsDbId: session.notionCommandsDbId,
+          ...optionsFromIds(idsFromSession(session)),
           config: resolveSyncConfig(session.notionSyncConfig),
           onProgress: (message) => send({ type: "progress", message }),
         });
 
         if (result.success) send({ type: "done", ...result, success: undefined });
-        else send({ type: "error", message: result.error ?? "Erreur inconnue" });
+        else send({ type: "error", message: result.error ?? t("common.unknownError") });
       } catch (err) {
-        send({ type: "error", message: err instanceof Error ? err.message : "Erreur inconnue" });
+        send({ type: "error", message: err instanceof Error ? err.message : t("common.unknownError") });
       } finally {
-        runningSyncs.delete(steamId);
+        finishSync(steamId);
         controller.close();
       }
     },
@@ -91,34 +73,18 @@ export async function POST() {
 const NOTION_ID = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 const NOTION_URL = /^https:\/\/([\w-]+\.)?notion\.(so|site)\//;
 
-const ID_FIELDS = {
-  pageId: "notionSyncPageId",
-  libraryDbId: "notionLibraryDbId",
-  achievementsDbId: "notionAchievementsDbId",
-  wishlistDbId: "notionWishlistDbId",
-  friendsDbId: "notionFriendsDbId",
-  badgesDbId: "notionBadgesDbId",
-  inventoryDbId: "notionInventoryDbId",
-  workshopDbId: "notionWorkshopDbId",
-  groupsDbId: "notionGroupsDbId",
-  statsDbId: "notionStatsDbId",
-  communityItemsDbId: "notionCommunityItemsDbId",
-  commandsDbId: "notionCommandsDbId",
-  profilePageId: "notionProfilePageId",
-} as const satisfies Record<string, keyof SessionData>;
-
 export async function PATCH(request: NextRequest) {
   const session = await getSession();
 
   if (!session.isLoggedIn) {
-    return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
+    return NextResponse.json({ error: (await getT()).t("api.unauthenticated") }, { status: 401 });
   }
 
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 
-  for (const [field, sessionKey] of Object.entries(ID_FIELDS)) {
-    const value = body[field];
-    if (typeof value === "string" && NOTION_ID.test(value)) session[sessionKey] = value;
+  for (const field of SYNC_ID_FIELDS) {
+    const value = body[field.result];
+    if (typeof value === "string" && NOTION_ID.test(value)) session[field.session] = value;
   }
   if (typeof body.pageUrl === "string" && NOTION_URL.test(body.pageUrl)) session.notionSyncPageUrl = body.pageUrl;
 
@@ -130,7 +96,7 @@ export async function PATCH(request: NextRequest) {
 
   await session.save();
 
-  // Keep the automatic-commands link (if enabled) in step with the latest database id / token
+  // Keep the opt-in server-side records (automatic commands, scheduled sync) in step with the latest ids / token
   if (session.notionWorkspaceId && session.notionToken && session.steamId) {
     const link = await getWorkspaceLink(session.notionWorkspaceId).catch(() => null);
     if (link) {
@@ -139,8 +105,13 @@ export async function PATCH(request: NextRequest) {
         notionToken: session.notionToken,
         steamId: session.steamId,
         commandsDbId: session.notionCommandsDbId ?? "",
+        locale: link.locale,
       }).catch(() => undefined);
     }
+    await refreshScheduledSync(session.notionWorkspaceId, {
+      notionToken: session.notionToken,
+      ids: idsFromSession(session),
+    }).catch(() => undefined);
   }
 
   return NextResponse.json({ ok: true });

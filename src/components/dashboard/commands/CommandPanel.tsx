@@ -7,6 +7,7 @@ import NotionCommands from "@/components/dashboard/commands/NotionCommands";
 import type { CommandInfo, RunRequest } from "@/components/dashboard/commands/types";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { TabList, TabPanel } from "@/components/ui/Tabs";
+import { useI18n } from "@/lib/i18n/client";
 
 interface Props {
   commands: CommandInfo[];
@@ -14,17 +15,18 @@ interface Props {
   hasCommandsDb: boolean;
 }
 
-const TABS = [
-  { id: "console", label: "Console" },
-  { id: "notion", label: "Dans Notion" },
-  { id: "catalogue", label: "Catalogue" },
-];
-
 const ID_PREFIX = "commands";
 
 export default function CommandPanel({ commands, notionConnected, hasCommandsDb }: Props) {
+  const { t } = useI18n();
   const [tab, setTab] = useState("console");
   const [request, setRequest] = useState<RunRequest | null>(null);
+
+  const tabs = [
+    { id: "console", label: t("commands.tab.console") },
+    { id: "notion", label: t("commands.tab.notion") },
+    { id: "catalogue", label: t("commands.tab.catalogue") },
+  ];
 
   function runExample(line: string) {
     setTab("console");
@@ -33,12 +35,9 @@ export default function CommandPanel({ commands, notionConnected, hasCommandsDb 
 
   return (
     <Card>
-      <CardHeader
-        title="Commandes Steam"
-        description="Teste une commande ici, puis écris-la dans une page Notion pour y insérer le résultat."
-      />
+      <CardHeader title={t("commands.title")} description={t("commands.description")} />
       <CardBody className="space-y-5">
-        <TabList tabs={TABS} active={tab} onChange={setTab} label="Commandes" idPrefix={ID_PREFIX} />
+        <TabList tabs={tabs} active={tab} onChange={setTab} label={t("commands.tabsLabel")} idPrefix={ID_PREFIX} />
         <TabPanel id="console" idPrefix={ID_PREFIX} active={tab}>
           <CommandConsole request={request} />
         </TabPanel>

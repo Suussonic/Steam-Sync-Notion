@@ -8,7 +8,7 @@
 
 import type { Client } from "@notionhq/client";
 import type { BlockObjectRequest, BlockObjectResponse } from "@notionhq/client/build/src/api-endpoints";
-import { runCommand, type CommandResult } from "@/lib/steam/commands";
+import { runCommand, type CommandContext, type CommandResult } from "@/lib/steam/commands";
 import { notionRetry } from "@/lib/notion/client";
 import { buildItemBlocks, insertBlocks } from "@/lib/notion/commands/blocks";
 import { sleep } from "@/lib/infra/http";
@@ -149,7 +149,7 @@ function buildInlineBlocks(result: CommandResult, command: string): BlockObjectR
  */
 export async function expandRecentPages(
   notion: Client,
-  ctx: { steamId?: string },
+  ctx: CommandContext,
   sinceMs = 15 * 60_000
 ): Promise<{ pages: number; replaced: number }> {
   const res = await notionRetry(() =>
@@ -175,7 +175,7 @@ export async function expandRecentPages(
 export async function expandInlineCommands(
   notion: Client,
   pageId: string,
-  ctx: { steamId?: string }
+  ctx: CommandContext
 ): Promise<number> {
   const candidates = (await findQuietCandidates(notion, pageId)).slice(0, MAX_COMMANDS_PER_PAGE);
   let replaced = 0;

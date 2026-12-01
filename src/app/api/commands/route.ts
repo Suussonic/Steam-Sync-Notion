@@ -2,33 +2,32 @@ import { NextResponse } from "next/server";
 import { createNotionClient } from "@/lib/notion/client";
 import { getSession } from "@/lib/auth/session";
 import { runNotionCommands } from "@/lib/notion/commands/database";
-
-export const maxDuration = 120;
+import { resolveSyncConfig, storeLocaleOf } from "@/lib/config/sync-config";
+import { getT } from "@/lib/i18n/server";
 
 // ─── POST /api/commands — runs the pending rows of the Notion "Commandes Steam" database ──
 
 export async function POST() {
   const session = await getSession();
+  const { t } = await getT();
 
   if (!session.isLoggedIn || !session.steamId || !session.notionToken) {
-    return NextResponse.json({ error: "Non authentifié. Connecte-toi avec Steam et Notion d'abord." }, { status: 401 });
+    return NextResponse.json({ error: t("api.unauthenticatedConnect") }, { status: 401 });
   }
   if (!session.notionCommandsDbId) {
-    return NextResponse.json(
-      { error: "La base « Commandes Steam » n'existe pas encore. Lance d'abord une synchronisation." },
-      { status: 409 }
-    );
+    return NextResponse.json({ error: t("api.commandsDbMissing") }, { status: 409 });
   }
 
   try {
     const notion = createNotionClient(session.notionToken);
     const { executed, failed } = await runNotionCommands(notion, session.notionCommandsDbId, {
       steamId: session.steamId,
+      locale: storeLocaleOf(resolveSyncConfig(session.notionSyncConfig)),
     });
     return NextResponse.json({ ok: true, executed, failed });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Erreur inconnue" },
+      { error: err instanceof Error ? err.message : t("common.unknownError") },
       { status: 500 }
     );
   }

@@ -27,12 +27,8 @@ export interface RunRequest {
   id: number;
 }
 
-export const GROUP_LABEL: Record<CommandInfo["group"], string> = {
-  image: "Images",
-  game: "Infos d'un jeu",
-  user: "Profil",
-  meta: "Aide",
-};
+/** Display order of the command groups; their title is the `commands.group.<group>` message. */
+export const GROUP_ORDER: ReadonlyArray<CommandInfo["group"]> = ["image", "game", "user", "meta"];
 
 /** Removes a leading "/steam" so a command can be pasted as typed in Notion. */
 export const stripPrefix = (input: string) => input.replace(/^\s*[/!]?steam\s+/i, "").trim();

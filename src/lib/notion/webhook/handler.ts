@@ -71,7 +71,7 @@ export async function handleWebhookEvent(event: NotionWebhookEvent): Promise<voi
   inFlight.add(pageId);
   try {
     const notion = createNotionClient(link.notionToken);
-    const ctx = { steamId: link.steamId };
+    const ctx = { steamId: link.steamId, locale: link.locale };
 
     // 1. A row of the "Commandes Steam" database
     if (isRow && link.commandsDbId) {

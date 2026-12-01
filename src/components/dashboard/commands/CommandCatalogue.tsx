@@ -1,6 +1,7 @@
 "use client";
 
-import { GROUP_LABEL, type CommandInfo } from "@/components/dashboard/commands/types";
+import { GROUP_ORDER, type CommandInfo } from "@/components/dashboard/commands/types";
+import { useI18n } from "@/lib/i18n/client";
 
 interface Props {
   commands: CommandInfo[];
@@ -9,16 +10,17 @@ interface Props {
 }
 
 export default function CommandCatalogue({ commands, onRun }: Props) {
-  const groups = (Object.keys(GROUP_LABEL) as CommandInfo["group"][])
-    .map((group) => ({ group, items: commands.filter((c) => c.group === group) }))
-    .filter((g) => g.items.length > 0);
+  const { t } = useI18n();
+  const groups = GROUP_ORDER.map((group) => ({ group, items: commands.filter((c) => c.group === group) })).filter(
+    (g) => g.items.length > 0
+  );
 
   return (
     <div className="space-y-6">
-      <p className="text-xs text-muted">{commands.length} commandes disponibles. Clique sur l&apos;une d&apos;elles pour l&apos;essayer.</p>
+      <p className="text-xs text-muted">{t("catalogue.count", { count: commands.length })}</p>
       {groups.map(({ group, items }) => (
         <section key={group}>
-          <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-faint">{GROUP_LABEL[group]}</h3>
+          <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-faint">{t(`commands.group.${group}`)}</h3>
           <ul className="divide-y divide-line rounded-xl border border-line">
             {items.map((command) => (
               <li key={command.name}>

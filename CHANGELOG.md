@@ -1,5 +1,71 @@
 # Changelog
 
+## [1.2.0] - 2026-12-01
+
+Version consacrée à la qualité, aux commandes et aux rappels de sortie, à l'interface multilingue et à l'auto-hébergement.
+
+### Ajouté
+
+**Qualité et automatisation**
+
+- Tests automatisés avec Vitest (`npm test`, `npm run test:watch`) et un faux Notion en mémoire : dates de sortie sous trois fuseaux horaires, analyse et exécution des commandes, écriture sans doublon, DLC et nettoyage de l'ancienne liste, vues de sorties, connexion Steam (OpenID), signature du webhook, quota d'appels, nouvelles tentatives HTTP, synchronisation planifiée, notes de release, choix de la langue et complétude des traductions.
+- Intégration continue GitHub Actions (Node 24 et 26) : vérification des types, lint, tests et build à chaque pull request et push sur `main`, un job qui construit l'image Docker, la démarre et interroge `/api/health`, plus un audit des dépendances de production à titre informatif.
+- Workflow de release : un tag `vX.Y.Z` vérifie la version de `package.json` et la présence de la section du journal, relance les contrôles et publie la release GitHub avec le texte du journal (`scripts/release-notes.mjs`).
+- `SECURITY.md` : procédure de signalement d'une faille.
+- Synchronisation automatique quotidienne, optionnelle : route `/api/cron/sync` protégée par `CRON_SECRET`, appelée par un planificateur HTTP (profil `scheduler` de `docker-compose.yml`, cron système...), interrupteur dans le tableau de bord. Le compte à synchroniser est conservé côté serveur (jeton Notion chiffré) uniquement quand l'utilisateur l'active.
+- Budget de temps des synchronisations planifiées (`CRON_BUDGET_SECONDS`) : à l'échéance, l'exécution s'arrête proprement et l'appel suivant reprend.
+
+**Commandes et rappels de sortie**
+
+- Commandes `tags` (tags du jeu) et `discount` (remise, prix avant et après, fin de l'offre avec compte à rebours ; alias `promo`, `promotion`, `remise`, `solde`).
+- Variantes d'avis `reviews:total`, `reviews:percent` et `reviews:label`, utilisables dans une phrase. `reviews:positive` et `reviews:negative` répondent par une explication claire.
+- Langue et pays par commande : `lang:english`, `country:US` (alias `langue`, `language`, `pays`). Par défaut, la langue et le pays de « Configurer » s'appliquent, y compris dans le webhook et l'analyse de page.
+- Colonne « Jours avant sortie » (bibliothèque et liste de souhaits), rafraîchie à chaque synchronisation.
+- Deux vues créées par l'API sur la liste de souhaits : « Sorties à venir » et « Sorties dans les 30 jours ». Option « Vues des sorties à venir » dans « Configurer » pour les désactiver.
+
+**Interface multilingue et auto-hébergement**
+
+- Interface en français et en anglais : sélecteur FR / EN dans l'en-tête, choix mémorisé dans le cookie `ssn-lang`. Sans choix, la langue vient du réglage « Langue » de « Configurer » quand elle a une traduction, sinon du navigateur, sinon le français. Concerne l'accueil, le tableau de bord, la boîte de configuration, le catalogue de commandes, les pages légales et les erreurs de routes affichées à l'écran (`src/lib/i18n/`).
+- Pages `/privacy` et `/terms` en anglais, avec la mention du cookie de langue.
+- `docs/HOSTING.md` : création de la clé Steam et de l'intégration Notion, variables, déploiement Docker ou Node.js, stockage, planification, vérification, dépannage.
+- Auto-hébergement Docker : `Dockerfile` (build en plusieurs étapes, utilisateur sans droits, volume `/app/.data`, sonde de santé), `.dockerignore` et `docker-compose.yml` avec un profil `scheduler` qui appelle `/api/cron/sync` toutes les heures.
+- Route `GET /api/health` : 200 quand les variables obligatoires sont présentes, 503 avec leurs noms (jamais les valeurs) sinon.
+- `docs/PUBLICATION.md` : ce qui est prêt, ce que l'exploitant doit faire, exigences Notion et Valve, sources hors API Web documentée avec un modèle de demande d'accord écrit, règles de marque sur le logo et le nom, liste de contrôle.
+
+### Modifié
+
+- Node.js 24 ou plus est requis (`engines`) ; la CI et l'image Docker utilisent Node 26, la LTS actuelle. `@types/node` passe à la version 24. Les actions GitHub `checkout` et `setup-node` passent en version 7.
+- `next` et `eslint-config-next` passent de 15.5.18 à 15.5.29, ce qui corrige les avis de sécurité publiés pour 15.5.18 (déni de service et SSRF sur les Server Actions, cache) ; `npm audit fix` met à jour trois dépendances indirectes (`nanoid`, `sharp`, `source-map-js`).
+- `release` ajoute le compte à rebours pour un jeu à venir ; `deck` donne le verdict et sa signification. Un jeu sorti vide « Sortie prévue » et « Jours avant sortie ».
+- Le cache des fiches du Store passe en version 5 (fin de promotion).
+- Le point d'accès public `/api/steam` garde le français et la France par défaut, car ses réponses sont partagées ; la langue se choisit dans l'adresse avec `lang:`.
+- Le script `lint` utilise `eslint src tests`.
+- La déconnexion de Notion supprime aussi l'enregistrement de la synchronisation automatique.
+- Le verrou « une synchronisation à la fois par compte » est partagé entre synchronisation manuelle et planifiée.
+- La table des identifiants conservés d'une synchronisation à l'autre est unique (`src/lib/notion/schedule/sync-ids.ts`) au lieu d'être répétée.
+- Le pied de page reprend l'attribution demandée par Valve (« © année Valve Corporation. Steam et le logo Steam sont des marques... »).
+- La politique de confidentialité décrit les données conservées pour la synchronisation automatique et le cookie de langue. `OPERATOR_NAME` est vide par défaut ; les pages légales choisissent alors la formulation générique dans la langue de l'interface.
+- Les pages sont rendues à la demande (la langue dépend du cookie et du navigateur), y compris `/privacy` et `/terms` qui étaient statiques.
+- `next.config.ts` produit une sortie autonome quand `BUILD_STANDALONE=true` (utilisé par le Dockerfile uniquement). Les exports `maxDuration` des routes sont retirés.
+- `vitest.config.ts` transforme le JSX, pour tester les composants de rendu de texte.
+
+### Corrigé
+
+- `npm ci` échouait sous Linux (Docker, GitHub Actions) : le `package-lock.json` généré sous Windows n'avait pas les entrées `@emnapi/core` et `@emnapi/runtime`, dépendances de `@img/sharp-wasm32`. Elles y sont ajoutées.
+
+### Connu
+
+- Une alerte `npm audit` reste ouverte sur `postcss`, embarqué dans Next.js : son correctif n'existe que dans Next.js 16 (version majeure). L'application ne traite aucun CSS fourni par un utilisateur.
+- La boucle de traitement des commandes était déjà isolée (un échec n'empêche pas les suivantes) ; elle est maintenant couverte par un test.
+- Le nombre exact d'avis positifs et négatifs n'est pas disponible : `store.steampowered.com/appreviews` n'existe plus.
+- L'API Notion ne permet pas de définir un rappel sur une date : les vues et la colonne « Jours avant sortie » en tiennent lieu.
+- Le contenu écrit dans Notion (noms de colonnes, statuts, titres, libellés des résultats de commandes), les messages de progression d'une synchronisation et les journaux restent en français : l'application retrouve ses colonnes par leur nom.
+- Ce qui dépend d'un tiers ne peut pas l'être par du code : accord de Valve sur les sources hors API Web documentée, décision sur le logo (il reprend une forme de cube proche de celle de Notion et un symbole Steam, contraire aux règles de Valve sur son logo) et sur le nom, captures d'écran, soumission de la fiche Notion. Ils sont détaillés dans `docs/PUBLICATION.md`.
+
+### Mise à jour depuis 1.1
+
+Node.js 24 ou plus est requis. Les colonnes et les vues sont créées à la prochaine synchronisation. Pour une image Docker ou une publication, voir `docs/HOSTING.md` et `docs/PUBLICATION.md`.
+
 ## [1.1.0] - 2026-12-01
 
 Version consacrée aux données de jeux.

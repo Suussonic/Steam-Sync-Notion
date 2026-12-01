@@ -4,6 +4,8 @@ import { Badge } from "@/components/ui/Badge";
 import { ButtonLink, buttonClasses } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { CheckIcon, ExternalIcon } from "@/components/ui/Icons";
+import { formatDateTime } from "@/lib/i18n";
+import { getT } from "@/lib/i18n/server";
 
 interface Props {
   steam: { name: string; id: string; avatarUrl?: string };
@@ -13,10 +15,12 @@ interface Props {
 }
 
 /** The three set-up steps (Steam, Notion, first synchronisation) with their current state. */
-export default function SetupSteps({ steam, notion, lastSyncAt, pageUrl }: Props) {
+export default async function SetupSteps({ steam, notion, lastSyncAt, pageUrl }: Props) {
+  const { t, locale } = await getT();
+
   return (
-    <ol className="grid gap-4 md:grid-cols-3" aria-label="Étapes de mise en route">
-      <Step index={1} done title="Steam" status={<Badge tone="success">Connecté</Badge>}>
+    <ol className="grid gap-4 md:grid-cols-3" aria-label={t("setup.label")}>
+      <Step index={1} done title="Steam" status={<Badge tone="success">{t("setup.connected")}</Badge>}>
         <div className="flex items-center gap-3">
           {steam.avatarUrl ? (
             <Image
@@ -45,22 +49,22 @@ export default function SetupSteps({ steam, notion, lastSyncAt, pageUrl }: Props
         index={2}
         done={notion.connected}
         title="Notion"
-        status={<Badge tone={notion.connected ? "success" : "warning"}>{notion.connected ? "Connecté" : "À connecter"}</Badge>}
+        status={<Badge tone={notion.connected ? "success" : "warning"}>{notion.connected ? t("setup.connected") : t("setup.toConnect")}</Badge>}
       >
         {notion.connected ? (
           <>
             <p className="truncate text-sm text-ink">{notion.workspaceName}</p>
             <form action="/api/auth/notion/disconnect" method="post" className="mt-2">
               <button type="submit" className={buttonClasses("ghost", "sm", "-ml-3")}>
-                Déconnecter Notion
+                {t("setup.disconnect")}
               </button>
             </form>
           </>
         ) : (
           <>
-            <p className="text-xs leading-relaxed text-muted">Autorise l&apos;intégration pour créer tes pages.</p>
+            <p className="text-xs leading-relaxed text-muted">{t("setup.authorize")}</p>
             <ButtonLink href="/api/auth/notion" variant="primary" size="sm" className="mt-3">
-              Connecter Notion
+              {t("common.connectNotion")}
             </ButtonLink>
           </>
         )}
@@ -69,21 +73,21 @@ export default function SetupSteps({ steam, notion, lastSyncAt, pageUrl }: Props
       <Step
         index={3}
         done={!!lastSyncAt}
-        title="Synchronisation"
-        status={<Badge tone={lastSyncAt ? "success" : "neutral"}>{lastSyncAt ? "Effectuée" : "En attente"}</Badge>}
+        title={t("setup.sync")}
+        status={<Badge tone={lastSyncAt ? "success" : "neutral"}>{lastSyncAt ? t("setup.done") : t("setup.pending")}</Badge>}
       >
         {lastSyncAt ? (
           <>
-            <p className="text-sm text-ink">{new Date(lastSyncAt).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" })}</p>
+            <p className="text-sm text-ink">{formatDateTime(lastSyncAt, locale)}</p>
             {pageUrl && (
               <ButtonLink href={pageUrl} target="_blank" variant="ghost" size="sm" icon={<ExternalIcon />} className="-ml-3 mt-1">
-                Ouvrir dans Notion
+                {t("common.openInNotion")}
               </ButtonLink>
             )}
           </>
         ) : (
           <p className="text-xs leading-relaxed text-muted">
-            {notion.connected ? "Lance ta première synchronisation ci-dessous." : "Connecte Notion pour commencer."}
+            {notion.connected ? t("setup.firstSync") : t("setup.connectToStart")}
           </p>
         )}
       </Step>

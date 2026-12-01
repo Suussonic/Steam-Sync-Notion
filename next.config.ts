@@ -9,6 +9,8 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // Self-contained server folder for the Docker image (see Dockerfile)
+  ...(process.env.BUILD_STANDALONE === "true" ? { output: "standalone" as const } : {}),
   images: {
     // Steam serves avatars and game art from several CDN hostnames (akamai, fastly, cloudflare…)
     remotePatterns: [

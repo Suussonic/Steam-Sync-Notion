@@ -18,7 +18,7 @@ const ITEM_TTL = 12 * HOUR;
 /** Most popular tags requested per app; the sync keeps as many as the user configured. */
 const TAGS_PER_ITEM = 20;
 /** Bump the version whenever the StoreItem shape changes so stale cache files are ignored. */
-const itemKey = (locale: StoreLocale, appId: number) => `store-item:v4:${localeKey(locale)}:${appId}`;
+const itemKey = (locale: StoreLocale, appId: number) => `store-item:v5:${localeKey(locale)}:${appId}`;
 
 export interface StoreItemAssets {
   header?: string;
@@ -73,6 +73,8 @@ export interface StoreItem {
   priceFinalCents?: number;
   priceInitialCents?: number;
   discountPct?: number;
+  /** End of the current promotion (unix seconds), when Steam announces one. */
+  discountEndTimestamp?: number;
   priceFormatted?: string;
   priceInitialFormatted?: string;
   assets: StoreItemAssets;
@@ -131,6 +133,7 @@ function toStoreItem(raw: any): StoreItem | null {
     priceFinalCents: price(option?.final_price_in_cents),
     priceInitialCents: price(option?.original_price_in_cents ?? option?.final_price_in_cents),
     discountPct: option?.discount_pct,
+    discountEndTimestamp: Number(option?.active_discounts?.[0]?.discount_end_date) || undefined,
     priceFormatted: option?.formatted_final_price,
     priceInitialFormatted: option?.formatted_original_price,
     assets: {
@@ -295,15 +298,19 @@ export interface StoreSearchHit {
 }
 
 /** Finds games by (partial) name using the public store search. Best match first. */
-export async function searchStoreGames(term: string, limit = 5): Promise<StoreSearchHit[]> {
+export async function searchStoreGames(
+  term: string,
+  limit = 5,
+  locale: StoreLocale = DEFAULT_STORE_LOCALE
+): Promise<StoreSearchHit[]> {
   const query = term.trim();
   if (!query) return [];
 
-  const key = `store-search:${query.toLowerCase()}`;
+  const key = `store-search:${localeKey(locale)}:${query.toLowerCase()}`;
   let hits = await peekCache<StoreSearchHit[]>(key);
   if (!hits) {
     const data = await fetchJson<{ items?: Array<{ id: number; name: string; type?: string }> }>(
-      `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=french&cc=FR`
+      `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=${locale.language}&cc=${locale.country}`
     );
     hits = (data?.items ?? []).map((i) => ({ appid: i.id, name: i.name }));
     if (hits.length > 0) storeCache(key, 24 * HOUR, hits);

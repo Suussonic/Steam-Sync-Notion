@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from "react";
 import ConfigDialog from "@/components/dashboard/ConfigDialog";
+import ScheduleToggle from "@/components/dashboard/ScheduleToggle";
 import { SYNC_SECTIONS } from "@/components/dashboard/config-sections";
 import { Badge } from "@/components/ui/Badge";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { CheckIcon, ExternalIcon, GearIcon, RefreshIcon } from "@/components/ui/Icons";
 import type { NotionSyncConfig } from "@/lib/config/sync-config";
+import { useI18n } from "@/lib/i18n/client";
 
 interface Props {
   notionConnected: boolean;
@@ -20,25 +22,19 @@ interface Props {
 type Status = "idle" | "syncing" | "done" | "error";
 type Counts = Record<string, number | undefined>;
 
-const COUNT_LABELS: Array<[key: string, label: string]> = [
-  ["gamesCount", "Jeux"],
-  ["achievementsCount", "Succès"],
-  ["wishlistCount", "Souhaits"],
-  ["friendsCount", "Amis"],
-  ["badgesCount", "Badges"],
-  ["inventoryCount", "Objets"],
-  ["workshopCount", "Workshop"],
-  ["groupsCount", "Groupes"],
-  ["statsCount", "Statistiques"],
-  ["communityItemsCount", "Objets de communauté"],
-  ["commandsCount", "Commandes"],
-];
-
-function formatDuration(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  return minutes > 0 ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
-}
-
+const COUNT_KEYS = [
+  "gamesCount",
+  "achievementsCount",
+  "wishlistCount",
+  "friendsCount",
+  "badgesCount",
+  "inventoryCount",
+  "workshopCount",
+  "groupsCount",
+  "statsCount",
+  "communityItemsCount",
+  "commandsCount",
+] as const;
 /** Seconds elapsed since `active` became true. */
 function useElapsedSeconds(active: boolean): number {
   const [seconds, setSeconds] = useState(0);
@@ -55,6 +51,7 @@ function useElapsedSeconds(active: boolean): number {
 }
 
 export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, lastSyncStats, pageUrl }: Props) {
+  const { t, formatDateTime } = useI18n();
   const [config, setConfig] = useState(initialConfig);
   const [configOpen, setConfigOpen] = useState(false);
   const [status, setStatus] = useState<Status>("idle");
@@ -64,18 +61,23 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
   const [error, setError] = useState("");
   const elapsed = useElapsedSeconds(status === "syncing");
 
+  const formatDuration = (seconds: number) =>
+    seconds >= 60
+      ? t("sync.minutes", { minutes: Math.floor(seconds / 60), seconds: seconds % 60 })
+      : t("sync.seconds", { seconds });
+
   async function handleSync() {
     setStatus("syncing");
-    setProgress("Connexion au serveur...");
+    setProgress(t("sync.connecting"));
     setError("");
 
     try {
       const res = await fetch("/api/sync", { method: "POST" });
       if (!res.ok) {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(json.error ?? `Erreur HTTP ${res.status}`);
+        throw new Error(json.error ?? t("common.httpError", { status: res.status }));
       }
-      if (!res.body) throw new Error("Aucun flux de données reçu.");
+      if (!res.body) throw new Error(t("sync.noStream"));
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -121,25 +123,25 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
         });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erreur inconnue");
+      setError(err instanceof Error ? err.message : t("common.unknownError"));
       setStatus("error");
     }
   }
 
   const syncing = status === "syncing";
-  const enabledSections = SYNC_SECTIONS.filter(({ key }) => config[key].enabled);
-  const resultTiles = COUNT_LABELS.filter(([key]) => (counts[key] ?? 0) > 0);
+  const enabledSections = SYNC_SECTIONS.filter((key) => config[key].enabled);
+  const resultTiles = COUNT_KEYS.filter((key) => (counts[key] ?? 0) > 0);
 
   return (
     <>
       <Card>
         <CardHeader
-          title="Synchronisation vers Notion"
-          description="Crée ou met à jour une page « Steam Sync Notion » avec une base de données par section."
+          title={t("sync.title")}
+          description={t("sync.description")}
           action={
             notionConnected && (
               <Button size="sm" icon={<GearIcon />} onClick={() => setConfigOpen(true)} disabled={syncing}>
-                Configurer
+                {t("sync.configure")}
               </Button>
             )
           }
@@ -147,26 +149,23 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
         <CardBody className="space-y-5">
           {!notionConnected ? (
             <div className="rounded-xl border border-dashed border-line-strong p-6 text-center">
-              <p className="text-sm font-medium">Notion n&apos;est pas encore connecté</p>
-              <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-muted">
-                Autorise l&apos;intégration Notion pour pouvoir créer ta bibliothèque et utiliser les commandes /steam dans
-                tes pages.
-              </p>
+              <p className="text-sm font-medium">{t("sync.notConnected")}</p>
+              <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-muted">{t("sync.notConnectedHint")}</p>
               <ButtonLink href="/api/auth/notion" variant="primary" className="mt-4">
-                Connecter Notion
+                {t("common.connectNotion")}
               </ButtonLink>
             </div>
           ) : (
             <>
               <div>
-                <p className="text-xs font-medium text-muted">Sections synchronisées</p>
+                <p className="text-xs font-medium text-muted">{t("sync.sections")}</p>
                 <ul className="mt-2 flex flex-wrap gap-1.5">
-                  {enabledSections.map(({ key, title }) => (
+                  {enabledSections.map((key) => (
                     <li key={key}>
-                      <Badge tone="accent">{title}</Badge>
+                      <Badge tone="accent">{t(`section.${key}.title`)}</Badge>
                     </li>
                   ))}
-                  {enabledSections.length === 0 && <li className="text-xs text-faint">Aucune section activée.</li>}
+                  {enabledSections.length === 0 && <li className="text-xs text-faint">{t("sync.noSection")}</li>}
                 </ul>
               </div>
 
@@ -179,21 +178,21 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
                   icon={<RefreshIcon />}
                   onClick={handleSync}
                 >
-                  {syncing ? "Synchronisation en cours" : lastSyncAt || status === "done" ? "Synchroniser à nouveau" : "Lancer la synchronisation"}
+                  {syncing ? t("sync.running") : lastSyncAt || status === "done" ? t("sync.again") : t("sync.start")}
                 </Button>
                 {resultUrl && !syncing && (
                   <ButtonLink href={resultUrl} target="_blank" size="lg" icon={<ExternalIcon />}>
-                    Ouvrir dans Notion
+                    {t("common.openInNotion")}
                   </ButtonLink>
                 )}
               </div>
 
               {syncing && (
                 <div className="space-y-2" aria-live="polite">
-                  <div className="progress-indeterminate h-1 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="Synchronisation en cours" />
+                  <div className="progress-indeterminate h-1 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label={t("sync.running")} />
                   <p className="text-sm text-ink">{progress}</p>
                   <p className="text-xs text-faint">
-                    {formatDuration(elapsed)} · La première synchronisation peut durer plusieurs minutes, les suivantes sont bien plus rapides.
+                    {formatDuration(elapsed)} · {t("sync.durationHint")}
                   </p>
                 </div>
               )}
@@ -207,12 +206,12 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
               {status === "done" && (
                 <div className="rounded-xl border border-success/25 bg-success/5 p-4">
                   <p className="flex items-center gap-2 text-sm font-medium text-success">
-                    <CheckIcon /> Synchronisation terminée
+                    <CheckIcon /> {t("sync.finished")}
                   </p>
                   <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    {resultTiles.map(([key, label]) => (
+                    {resultTiles.map((key) => (
                       <div key={key} className="rounded-lg bg-black/20 px-3 py-2">
-                        <dt className="text-[11px] text-muted">{label}</dt>
+                        <dt className="text-[11px] text-muted">{t(`count.${key}`)}</dt>
                         <dd className="text-lg font-semibold tabular-nums">{counts[key]}</dd>
                       </div>
                     ))}
@@ -222,11 +221,12 @@ export default function SyncPanel({ notionConnected, initialConfig, lastSyncAt, 
 
               {status === "idle" && lastSyncAt && (
                 <p className="text-xs text-muted">
-                  Dernière synchronisation :{" "}
-                  {new Date(lastSyncAt).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" })}
-                  {lastSyncStats && ` · ${lastSyncStats.games} jeux · ${lastSyncStats.achievements} succès`}
+                  {t("sync.last")} {formatDateTime(lastSyncAt)}
+                  {lastSyncStats && ` · ${t("sync.lastStats", { games: lastSyncStats.games, achievements: lastSyncStats.achievements })}`}
                 </p>
               )}
+
+              <ScheduleToggle />
             </>
           )}
         </CardBody>
